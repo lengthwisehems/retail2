@@ -1,4 +1,15 @@
 #!/usr/bin/env python3
+"""STAUD denim inventory scraper.
+
+Run from Windows Command Prompt with one command (paste the file path):
+
+    python "C:\\path\\to\\staud_inventory.py" --dry-run    -> does everything, prints a
+                                                              preview, writes NO CSV
+    python "C:\\path\\to\\staud_inventory.py"              -> normal run, writes the CSV
+
+Run the dry run first. Every log line starts with a US Central timestamp; the
+product-page step shows progress and an ETA.
+"""
 from __future__ import annotations
 
 import argparse
@@ -9,8 +20,9 @@ import os
 import re
 import sys
 import time
+import unicodedata
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from fractions import Fraction
 from pathlib import Path
@@ -18,6 +30,12 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import requests
 from bs4 import BeautifulSoup
+
+try:  # Windows Python has no time-zone database unless the tzdata package is installed
+    from zoneinfo import ZoneInfo
+    CENTRAL_TZ: Any = ZoneInfo("America/Chicago")
+except Exception:  # noqa: BLE001
+    CENTRAL_TZ = None
 
 BRAND = "STAUD"
 BASE_DIR = Path(__file__).resolve().parent
@@ -130,49 +148,12 @@ FILTER_PRODUCT_TYPE_WORDS = {
     "Sweatpants", "Sweats", "Sweatshirt", "Sweatshirts", "Swim", "T Shirt", "T Shirts", "Tank", "Tank Tops", "Tee", "Tees", "Top", "Tops", "Tote"
 }
 
-STYLE_REMOVE_TERMS = [
-    # Original list (kept — none of these conflict with the new spec below)
-    "Accent Hardware", "Beaded", "Corduroy", "Cuff", "Cuffed", "Darted", "Destroyed", "Distressed",
-    "Flap Pocket", "Flap", "Frayed Seam", "Front Yoke", "w/ Slit Hem", "Leather", "Lightweight",
-    "low and loose", "patch", "petite", "Pintucked", "Raw Hem", "Seam", "Seamed Front Yoke",
-    "Seamed", "Side Seam Snaps", "Split", "Snake Print", "Track Pant", "Vegan Leather", "vent",
-    "slit", "W/ Contrast Front Panel", "w/ Cuff", "w/ Flap Jean", "W/ Stud Detailing", "W/ Wide Cuff",
-    "W/Flap", "Welt Pocket", "With Cuff", "With Frayed Seam", "Zipper", "BELTED", "CROP", "CUTOFF",
-    "FLAG", "FLIP", "KRYSTAL", "CRYSTAL", "PANEL", "PLAID", "RENAISSANCE", "RINSE", "RIPPED",
-    "SADDLE", "SEQUIN", "SOTT", "SPARK", "SPARKLE", "SPLICED", "STUDDED", "TRASHED", "WAX",
-    "COATED", "FRONTIER", "LO", "SELVEDGE", "CRUSHED", "REPAIR", "SLICE", "PLUS", "ANKLE", "crease",
-    # 2026-08-03 spec Step 3 additions (union with the above; matching is
-    # already case-insensitive via re.IGNORECASE, so casing here is
-    # cosmetic only)
-    "Cargo", "Chap", "Constructed", "Cropped", "Cut-out", "Drawstring", "Extra", "Fit",
-    "High Rise", "High-Rise", "Inch", "Inset", "Jean", "Jeans", "Kick", "Long", "Low Rise",
-    "Low-Rise", "Mid Rise", "Mid-Rise", "Ms.", "Pant", "Pants", "Pleated", "Pocket", "Poplin",
-    "Retro", "Rolled Hem", "Rolled Up", "stretch", "Slouchy", "Stacked Waist", "Stacked",
-    "Stoned", "Super", "The", "Trouser", "Ultra", "Utility", "V-High Rise", "Vintage", "with", "seams", "tall"
-]
-
-
-def style_name(title: str) -> str:
-    """
-    Style Name derivation (2026-08-03 spec):
-      Step 1: everything before " | "
-      Step 2: "-" -> " " (e.g. "Wide-Leg" -> "Wide Leg")
-      Step 3: strip numbers, quotation marks, and all STYLE_REMOVE_TERMS
-    """
-    s = (title or "").split("|")[0]
-    s = s.replace("-", " ")
-    s = re.sub(r"\d+", " ", s)          # any numbers
-    s = s.replace('"', " ").replace("\u201c", " ").replace("\u201d", " ")  # quotation marks
-    for term in sorted(STYLE_REMOVE_TERMS, key=len, reverse=True):
-        s = re.sub(r"\b" + re.escape(term).replace(r"\ ", r"\s+") + r"\b", " ", s, flags=re.IGNORECASE)
-    s = re.sub(r"\s+", " ", s).strip()
-    return s.upper()
-
 CSV_HEADERS = [
-    "Style Id", "Handle", "Published At", "Created At", "Product", "Style Name", "Product Type", "Tags", "Vendor",
-    "Description", "Variant Title", "Color", "Size", "Rise", "Inseam", "Price", "Compare at Price",
-    "Available for Sale", "Quantity Available", "Quantity of style", "SKU - Shopify", "SKU - Brand", "Barcode",
-    "Image URL", "SKU URL", "Jean Style", "Inseam Style", "Inseam Label", "Rise Label", "Color - Standardized", "Stretch",
+    "Style Id", "Handle", "Published At", "Created At", "Updated At", "Product", "Product Title Alt", "Style Name",
+    "Product Type", "Tags", "Vendor", "Description", "Variant Title", "Color", "Size", "Rise", "Inseam", "Price",
+    "Compare at Price", "Available for Sale", "Quantity Available", "Quantity of style", "SKU - Shopify",
+    "SKU - Brand", "Barcode", "Image URL", "SKU URL", "Jean Style", "Inseam Style", "Inseam Label",
+    "Inseam Label Multi", "Rise Label", "Color - Standardized", "Stretch",
 ]
 
 GRAPHQL_COLLECTION_QUERY = """
@@ -189,7 +170,9 @@ query CollectionProducts($handle: String!, $cursor: String) {
         description
         publishedAt
         createdAt
+        updatedAt
         totalInventory
+        options { name values }
         onlineStoreUrl
         featuredImage { url }
         variants(first: 100) {
@@ -224,7 +207,9 @@ query ProductByHandle($handle: String!) {
     description
     publishedAt
     createdAt
+    updatedAt
     totalInventory
+    options { name values }
     onlineStoreUrl
     featuredImage { url }
     variants(first: 100) {
@@ -248,6 +233,29 @@ SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
 
 
+def central_now(ts: Optional[float] = None) -> datetime:
+    """US Central time. Uses the time-zone database when Python has one;
+    otherwise applies the US daylight-saving rule itself (2nd Sunday of March
+    to 1st Sunday of November, 2am), so Windows without tzdata still logs
+    the right time."""
+    utc = datetime.fromtimestamp(time.time() if ts is None else ts, tz=timezone.utc)
+    if CENTRAL_TZ is not None:
+        return utc.astimezone(CENTRAL_TZ)
+    year = utc.year
+    march = datetime(year, 3, 8, 8, tzinfo=timezone.utc)      # 2am CST = 08:00 UTC
+    dst_start = march + timedelta(days=(6 - march.weekday()) % 7)
+    nov = datetime(year, 11, 1, 7, tzinfo=timezone.utc)        # 2am CDT = 07:00 UTC
+    dst_end = nov + timedelta(days=(6 - nov.weekday()) % 7)
+    if dst_start <= utc < dst_end:
+        return utc.astimezone(timezone(timedelta(hours=-5), "CDT"))
+    return utc.astimezone(timezone(timedelta(hours=-6), "CST"))
+
+
+class CentralFormatter(logging.Formatter):
+    def formatTime(self, record, datefmt=None):  # noqa: N802 (logging API name)
+        return central_now(record.created).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
 def configure_logging() -> None:
     # Windows Command Prompt is not UTF-8 by default; never crash on a curly quote.
     for stream in (sys.stdout, sys.stderr):
@@ -256,11 +264,13 @@ def configure_logging() -> None:
         except Exception:
             pass
     OUTPUT_DIR.mkdir(exist_ok=True)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(message)s",
-        handlers=[logging.FileHandler(LOG_PATH, encoding="utf-8"), logging.StreamHandler()],
-    )
+    fmt = CentralFormatter("%(asctime)s [%(levelname)s] %(message)s")
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.handlers.clear()
+    for handler in (logging.FileHandler(LOG_PATH, encoding="utf-8"), logging.StreamHandler(sys.stdout)):
+        handler.setFormatter(fmt)
+        root.addHandler(handler)
 
 
 _WORKING_TOKEN: Optional[str] = None
@@ -369,6 +379,10 @@ def format_date(value: Optional[str]) -> str:
         return ""
     try:
         dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            # GraphQL dates are UTC; the product .json gives local time with an
+            # offset. Convert so both give the same date.
+            dt = dt.astimezone(timezone.utc)
         return f"{dt.month}/{dt.day}/{dt.year}"
     except Exception:
         return ""
@@ -902,26 +916,59 @@ def option_value(variant: dict, keys: Sequence[str]) -> str:
     return ""
 
 
+# Description tabs on the product page. The template number in the id
+# changes when STAUD edits the theme (28509057908909, 28652983386285, ...), so
+# match the stable start and end of the id rather than the whole id.
+PDP_TABS_SELECTOR = "[id^='product__tabs-group--template--'][id$='__main']"
+PDP_TABS_SKIP = ("shipping",)   # the "Shipping & returns" tab is not product text
+
+
+def _block_texts(block: Any) -> List[str]:
+    """One tab's text as a list of lines: each <li>/<p>/<br>-separated line."""
+    lis = block.find_all("li")
+    if lis:
+        return [li.get_text(" ", strip=True) for li in lis if li.get_text(" ", strip=True)]
+    for br in block.find_all("br"):
+        br.replace_with("\n")
+    paras = block.find_all("p")
+    texts = [p.get_text(" ", strip=True) for p in paras] if paras else [block.get_text(" ", strip=True)]
+    lines: List[str] = []
+    for t in texts:
+        lines.extend(x.strip() for x in t.split("\n") if x.strip())
+    return lines
+
+
+def pdp_description(soup: BeautifulSoup) -> str:
+    """Full description from the product page's tab group: the Description
+    tab plus the Fit & Fabric tab (and any other product tab), but not
+    Shipping & returns. Lines are joined with ". " like the check file."""
+    group = soup.select_one(PDP_TABS_SELECTOR)
+    parts: List[str] = []
+    if group is not None:
+        names = [b.get_text(" ", strip=True).lower() for b in group.select(".product__tab--trigger")]
+        contents = group.select(".product__tab-content")
+        for i, block in enumerate(contents):
+            name = names[i] if i < len(names) else ""
+            if any(word in name for word in PDP_TABS_SKIP):
+                continue
+            parts.extend(_block_texts(block))
+    else:
+        # Older theme: details in collapsible blocks.
+        for block in soup.select("[id^='Details-Content-content_block_'] > div"):
+            parts.extend(_block_texts(block))
+    text = ". ".join(parts)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 def parse_pdp_details(handle: str, html: str) -> Dict[str, Any]:
-    """Details text + Kiwi size-chart Rise/Inseam from a product page already
+    """Description + Kiwi size-chart Rise/Inseam from a product page already
     fetched by fetch_all_product_pages(). Empty html -> empty results."""
     if not html:
         return {"details_text": "", "rise_map": {}, "inseam_map": {}}
     soup = BeautifulSoup(html, "lxml")
     if not soup.find():
         soup = BeautifulSoup(html, "html.parser")
-    blocks = soup.select("[id^='Details-Content-content_block_'] > div")
-    parts: List[str] = []
-    for block in blocks:
-        lis = block.find_all("li")
-        if lis:
-            parts.extend([li.get_text(" ", strip=True) for li in lis if li.get_text(" ", strip=True)])
-        else:
-            txt = block.get_text(" ", strip=True)
-            if txt:
-                parts.append(txt)
-    txt = " ".join(parts)
-    txt = re.sub(r"\s+", " ", txt).strip()
+    txt = pdp_description(soup)
     kiwi_fields = extract_kiwi_fields(html)
     rise_map: Dict[str, str] = {}
     inseam_map: Dict[str, str] = {}
@@ -991,7 +1038,22 @@ def fetch_kiwi_measurements(kiwi_fields: Dict[str, str], handle: str) -> tuple[D
     return rise_by_size, inseam_by_size
 
 
+ALPHA_SIZE_RE = r"(?:X{0,3}S|M|X{0,3}L|[2-5]XL|[2-5]X|OS)"
+
+
+def _is_chart_size(value: str, allow_alpha: bool) -> bool:
+    v = value.strip().upper()
+    if re.fullmatch(r"\d{1,2}", v):
+        return True
+    return allow_alpha and re.fullmatch(ALPHA_SIZE_RE, v) is not None
+
+
 def find_size_row(rows: Sequence[Any], first_word: str) -> List[str]:
+    """The size header row of a Kiwi size chart. A row whose first cell starts
+    with the product's own name (e.g. "NOAH JEAN") may use letter sizes
+    (XS-XL); that was missing, so the Noah jean never got a Rise. The
+    fallback (a chart not named after the product) still needs number sizes,
+    so the generic STAUD apparel guide (XXS-XL) is never mistaken for it."""
     for row in rows:
         values = [str((cell or {}).get("value") or "").strip() for cell in row]
         if not values:
@@ -1000,14 +1062,15 @@ def find_size_row(rows: Sequence[Any], first_word: str) -> List[str]:
         data = [v.strip() for v in values[1:] if str(v).strip()]
         if not data:
             continue
-        numeric_like = sum(1 for v in data if re.fullmatch(r"\d{1,2}", v))
-        if not first_word or header.split()[:1] == [first_word]:
-            if numeric_like >= max(4, len(data) // 2):
+        named = bool(first_word) and header.split()[:1] == [first_word]
+        sizes_like = sum(1 for v in data if _is_chart_size(v, allow_alpha=named))
+        if not first_word or named:
+            if sizes_like >= max(4, len(data) // 2):
                 return data
     for row in rows:
         values = [str((cell or {}).get("value") or "").strip() for cell in row]
         data = [v.strip() for v in values[1:] if str(v).strip()]
-        if data and sum(1 for v in data if re.fullmatch(r"\d{1,2}", v)) >= max(4, len(data) // 2):
+        if data and sum(1 for v in data if _is_chart_size(v, allow_alpha=False)) >= max(4, len(data) // 2):
             return data
     return []
 
@@ -1049,42 +1112,107 @@ def is_filtered(handle: str, title: str, product_type: str) -> bool:
     return False
 
 
-def parse_inseam(desc: str, option3: str) -> str:
-    if option3:
-        num = parse_number_with_fraction(option3)
-        if num:
-            v = float(num)
-            if v > 38:
-                return f"{v / 2.54:.3f}".rstrip("0").rstrip(".")
-            return num
-    opt_match = re.search(r"inseam\s*options?\s*[:\-]?", desc, flags=re.IGNORECASE)
-    if opt_match:
-        snippet = desc[opt_match.end(): opt_match.end() + 120]
-        stop = re.search(r"(?:\bfit\b|\bmodel\b|\bcontact\b|\bcare\b|\bfabrication\b|\brise\b|[.;])", snippet, flags=re.IGNORECASE)
-        if stop:
-            snippet = snippet[:stop.start()]
-        tokens = re.findall(r"\d+(?:\.\d+)?(?:\s+\d+/\d+|/[0-9]+|\s*[¼½¾])?", snippet)
-        values = [normalize_measurement(tok) for tok in tokens if normalize_measurement(tok)]
-        numeric_values: List[float] = []
-        for v in values:
-            try:
-                numeric_values.append(float(v))
-            except Exception:
-                pass
-        if numeric_values:
-            return str(int(min(numeric_values))) if min(numeric_values).is_integer() else str(min(numeric_values))
+# METHOD 3 keywords, tried in this order (Carrie's list). Each is a regex for
+# the keyword itself; the number is looked for right after it, and if there
+# is none, right before it ('33" inseam' -> 33).
+INSEAM_KEYWORDS = [
+    # "inseam " in the list is read as the whole word, so 'a 33" inseam.' (no
+    # space after it) is still found.
+    r"inseam:\s*", r"inseam options:\s*", r"\binseam\b", r"inleg length:\s*", r"\binleg length\b",
+    r"inleg:\s*", r"\binleg\b",
+]
+_FRACTION_CHARS = {"\u00bc": " 1/4", "\u00bd": " 1/2", "\u00be": " 3/4", "\u215b": " 1/8", "\u215c": " 3/8",
+                   "\u215d": " 5/8", "\u215e": " 7/8"}
+# A measurement: 27 | 27.5 | 27 1/8 | 27-1/8 | 27½ | 1/2, then an optional unit.
+_MEASURE = r"(\d+(?:\.\d+)?(?:[\s-]+\d+/\d+)?|\d+/\d+)\s*-?\s*(cm|centimet(?:er|re)s?|\"|in(?:ch(?:es)?)?\b|\u201d|'')?"
 
-    patterns = [
-        r"(?:inseam options|inseam|inleg length|inleg)\s*[:\-]?\s*([0-9]+(?:\.[0-9]+)?(?:\s+[0-9]+/[0-9]+|/[0-9]+|\s*[¼½¾])?)\s*\"?",
-        r"([0-9]+(?:\.[0-9]+)?)\s*cm\s*/\s*([0-9]+(?:\.[0-9]+)?(?:\s+[0-9]+/[0-9]+|/[0-9]+|\s*[¼½¾])?)\s*\"",
-    ]
-    for pat in patterns:
-        m = re.search(pat, desc, flags=re.IGNORECASE)
-        if m:
-            if len(m.groups()) > 1:
-                return parse_number_with_fraction(m.group(2))
-            return parse_number_with_fraction(m.group(1))
+
+def _clean_measure_text(text: str) -> str:
+    t = text or ""
+    for ch, rep in _FRACTION_CHARS.items():
+        t = t.replace(ch, rep)
+    return t.replace("\u2033", '"').replace("\u201c", '"')
+
+
+def exact_number(token: str) -> str:
+    """"27 1/8" -> "27.125", "27" -> "27", "27.50" -> "27.5". Not rounded."""
+    total = Fraction(0)
+    for part in re.split(r"[\s-]+", (token or "").strip()):
+        if not part:
+            continue
+        try:
+            total += Fraction(part)
+        except (ValueError, ZeroDivisionError):
+            return ""
+    if total <= 0:
+        return ""
+    value = Decimal(total.numerator) / Decimal(total.denominator)
+    text = format(value.normalize(), "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def cm_to_inches(cm: str) -> str:
+    try:
+        inches = (Decimal(exact_number(cm)) / Decimal("2.54")).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+    except Exception:  # noqa: BLE001
+        return ""
+    text = format(inches.normalize(), "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _measurement_inches(match: "re.Match[str]", text: str) -> str:
+    """Inches from a _MEASURE match. A centimetre value is converted unless
+    an inch value follows it ("69cm / 27 1/8"" -> 27.125)."""
+    number, unit = match.group(1), (match.group(2) or "").lower()
+    if unit.startswith("c"):
+        after = re.match(r"\s*/\s*" + _MEASURE, text[match.end():])
+        if after and not (after.group(2) or "").lower().startswith("c"):
+            return exact_number(after.group(1))
+        return cm_to_inches(number)
+    return exact_number(number)
+
+
+def inseam_from_description(desc: str) -> str:
+    """METHOD 3: the first keyword (in INSEAM_KEYWORDS order) that has a
+    number right after it - or, failing that, right before it."""
+    text = _clean_measure_text(desc)
+    for kw in INSEAM_KEYWORDS:
+        for m in re.finditer(kw, text, flags=re.IGNORECASE):
+            after = re.match(r"[\s:\-]*" + _MEASURE, text[m.end():])
+            if after:
+                rel = re.match(r"[\s:\-]*", text[m.end():]).end()
+                inner = re.compile(_MEASURE).match(text, m.end() + rel)
+                value = _measurement_inches(inner, text) if inner else ""
+                if value:
+                    return value
+            before = re.search(_MEASURE + r"\s*$", text[:m.start()])
+            if before:
+                value = _measurement_inches(before, text[:m.start()])
+                if value:
+                    return value
     return ""
+
+
+def inseam_from_handle(handle: str) -> str:
+    """A whole-number inseam written in the handle, e.g. gus-relaxed-jean-33-rose -> 33."""
+    m = re.search(r"(?:^|-)(2[4-9]|3[0-7])(?:-|$)", handle or "")
+    return m.group(1) if m else ""
+
+
+def inseam_from_option(value: str) -> str:
+    """The variant's own inseam option ("30", "30\"", "76cm")."""
+    text = _clean_measure_text(value)
+    m = re.search(_MEASURE, text)
+    if not m:
+        return ""
+    inches = _measurement_inches(m, text)
+    if inches and not (m.group(2) or "").lower().startswith("c"):
+        try:
+            if float(inches) > 38:           # a bare centimetre number
+                return cm_to_inches(inches)
+        except ValueError:
+            pass
+    return inches
 
 
 def parse_rise(desc: str) -> str:
@@ -1118,8 +1246,12 @@ def determine_rise_label(title: str, handle: str, desc: str, tags: str) -> str:
     return ""
 
 
-def determine_jean_style(title: str, desc: str, tags: str) -> str:
-    if contains_any(title, ["barrel", "bowed", "bow leg", "stovepipe", "stove pipe", "horseshoe"]): return "Barrel"
+BARREL_WORDS = ["barrel", "bowed", "bow leg", "stovepipe", "stove-pipe", "horseshoe"]
+
+
+def jean_style_from_title(title: str, desc: str) -> str:
+    """Jean Style ladder, Step 1 - the product title."""
+    if contains_any(title, BARREL_WORDS): return "Barrel"
     if contains_any(title, ["tapered", "mom"]): return "Tapered"
     if contains_any(title, ["baggy"]): return "Baggy"
     if contains_any(title, ["flare"]): return "Flare"
@@ -1127,27 +1259,112 @@ def determine_jean_style(title: str, desc: str, tags: str) -> str:
     if contains_any(title, ["skinny"]): return "Skinny"
     if contains_any(title, ["wide leg"]): return "Wide Leg"
     if contains_any(title, ["cigarette"]): return "Straight from Knee"
-    if contains_any(title, ["straight"]) and contains_any(desc, ["classic straight-leg", "slim straight", "classic straight fit", "cigarette"]): return "Straight from Knee"
-    if contains_any(title, ["straight"]) and contains_any(desc, ["relaxed straight-leg", "loose", "relaxed straight"]): return "Straight from Thigh"
-    if contains_any(desc, ["barrel", "bowed", "bow leg", "stovepipe", "stove pipe", "horseshoe"]): return "Barrel"
+    if contains_any(title, ["straight"]) and contains_any(
+            desc, ["classic straight-leg", "slim straight", "slim-straight", "classic straight fit", "cigarette"]):
+        return "Straight from Knee"
+    if contains_any(title, ["straight"]) and contains_any(desc, ["relaxed straight-leg", "loose", "relaxed straight"]):
+        return "Straight from Thigh"
+    return ""
+
+
+def jean_style_from_description(desc: str) -> str:
+    """Jean Style ladder, Step 2 - the description.
+
+    Three lines of the 2026-12 spec were incomplete, so they are left out
+    rather than guessed (see the questions for Carrie):
+      - 'Else if the description contains " straight-meets-barrel'  (no result given)
+      - '"relaxed fit with a '90s-inspired" or ___'                 (second phrase missing)
+      - '"straight" AND ___ -> Straight from Thigh'                  (second condition missing)
+      - '"classic straight-leg", "classic straight fit", "straight" AND ___ -> Straight from
+         Knee/Thigh': the two complete phrases are used; the "straight AND ___" part is not.
+    """
+    if contains_any(desc, [" straight-meets-barrel "]) and contains_any(desc, ["tapers to a slim ankle"]):
+        return "Tapered"
+    if contains_any(desc, BARREL_WORDS): return "Barrel"
     if contains_any(desc, ["skinny"]): return "Skinny"
     if contains_any(desc, ["flare"]): return "Flare"
     if contains_any(desc, ["bootcut"]): return "Bootcut"
-    if contains_any(desc, ["taper"]): return "Tapered"
-    if contains_any(desc, ["wide leg", "palazzo"]): return "Wide Leg"
-    if contains_any(desc, ["classic straight-leg", "slim straight", "classic straight fit", "cigarette"]): return "Straight from Knee"
-    if contains_any(desc, ["relaxed fit with a 90s inspired"]): return "Straight from Thigh"
-    if contains_any(desc, ["baggy", "relaxed jean", "relaxed fit", "loose fit"]): return "Baggy"
-    if contains_any(tags, ["filter_style_barrel", "barrel", "bowed", "bow leg", "stovepipe", "stove pipe", "horseshoe"]): return "Barrel"
+    if contains_any(desc, ["taper", "tapering", "tapered"]): return "Tapered"
+    if contains_any(desc, ["wide leg", "wide-leg", "palazzo"]): return "Wide Leg"
+    if contains_any(desc, ["slim straight", "slim-straight", "cigarette"]): return "Straight from Knee"
+    if contains_any(desc, ["relaxed fit with a \u201890s-inspired"]): return "Straight from Thigh"
+    if contains_any(desc, ["classic straight-leg", "classic straight fit"]): return "Straight from Knee/Thigh"
+    if contains_any(desc, ["baggy", "relaxed jean", "relaxed fit", "relax fit", "loose fit"]): return "Baggy"
+    return ""
+
+
+def jean_style_from_tags(tags: str) -> str:
+    """Jean Style ladder, Step 4 - the tags."""
+    if contains_any(tags, ["filter_style_barrel"] + BARREL_WORDS): return "Barrel"
     if contains_any(tags, ["filter_style_skinny", "filter_style_superskinny", "skinny"]): return "Skinny"
     if contains_any(tags, ["filter_style_flare", "flare"]): return "Flare"
     if contains_any(tags, ["filter_style_boot", "bootcut", "boot"]): return "Bootcut"
-    if contains_any(tags, ["taper"]): return "Tapered"
-    if contains_any(tags, ["filter_style_wide", "wide leg", "wide", "palazzo"]): return "Wide Leg"
-    if contains_any(tags, ["filter_style_cigarette", "cigarette"]): return "Straight from Knee"
-    if contains_any(tags, ["straight"]) and contains_any(tags, ["baggy", "relaxed", "loose"]): return "Straight from Thigh"
+    if contains_any(tags, ["taper", "tapering", "tapered"]): return "Tapered"
+    if contains_any(tags, ["filter_style_wide", "wide leg", "wide-leg", "wide", "palazzo"]): return "Wide Leg"
+    if contains_any(tags, ["filter_style_cigarette", "cigarette"]) or (
+            contains_any(tags, ["slim"]) and contains_any(tags, ["straight"])):
+        return "Straight from Knee"
+    if contains_any(tags, ["straight"]) and contains_any(tags, ["baggy", "relaxed", "loose"]):
+        return "Straight from Thigh"
     if contains_any(tags, ["baggy", "loose", "relaxed"]): return "Baggy"
     return ""
+
+
+def resolve_jean_styles(products: List[Dict[str, Any]]) -> None:
+    """The 7-step Jean Style ladder over every product (one entry per
+    product/colour page, keys: title, desc, tags, draft_style_name). Sets
+    p["jean_style"] and p["jean_style_step"].
+
+    Steps 1, 2 and 4 read the product itself; 3, 5 and 7 compare products:
+      3  same first title word, all agreeing -> copy
+      5  same Style Name (the name before the Jean Style slot is filled),
+         all agreeing -> copy
+      7  within one first title word, the minority Jean Style changes to the
+         majority one (counted per product page; a tie changes nothing)."""
+    def first_word(p: Dict[str, Any]) -> str:
+        return normalize_text(p["title"]).split(" ")[0] if normalize_text(p["title"]) else ""
+
+    for p in products:
+        p["jean_style"], p["jean_style_step"] = "", ""
+        js = jean_style_from_title(p["title"], p["desc"])
+        if js:
+            p["jean_style"], p["jean_style_step"] = js, "1 title"
+            continue
+        js = jean_style_from_description(p["desc"])
+        if js:
+            p["jean_style"], p["jean_style_step"] = js, "2 description"
+
+    def copy_from_peers(key_fn, step: str) -> None:
+        groups: Dict[str, Set[str]] = defaultdict(set)
+        for p in products:
+            if p["jean_style"] and key_fn(p):
+                groups[key_fn(p)].add(p["jean_style"])
+        for p in products:
+            if not p["jean_style"] and key_fn(p) and len(groups.get(key_fn(p), set())) == 1:
+                p["jean_style"], p["jean_style_step"] = next(iter(groups[key_fn(p)])), step
+
+    copy_from_peers(first_word, "3 first word")
+    for p in products:
+        if not p["jean_style"]:
+            js = jean_style_from_tags(p["tags"])
+            if js:
+                p["jean_style"], p["jean_style_step"] = js, "4 tags"
+    copy_from_peers(lambda p: p.get("draft_style_name", ""), "5 style name")
+
+    by_word: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for p in products:
+        if p["jean_style"]:
+            by_word[first_word(p)].append(p)
+    for word, group in by_word.items():
+        counts = Counter(p["jean_style"] for p in group).most_common()
+        if len(counts) < 2 or counts[0][1] == counts[1][1]:
+            continue
+        majority = counts[0][0]
+        for p in group:
+            if p["jean_style"] != majority:
+                logging.info("Jean Style step 7: %s %s -> %s (majority of %s)", p["handle"], p["jean_style"],
+                             majority, word.upper())
+                p["jean_style"], p["jean_style_step"] = majority, "7 majority"
 
 
 def determine_inseam_style(title: str, handle: str, desc: str, tags: str, jean_style: str, inseam: str) -> str:
@@ -1172,6 +1389,31 @@ def determine_inseam_style(title: str, handle: str, desc: str, tags: str, jean_s
     if "full" in n and "ankle" not in n and "crop" not in n: return "Full Length"
     if "ankle" in n and "full" not in n and "crop" not in n: return "Ankle"
     if "crop" in n and "full" not in n and "ankle" not in n: return "Cropped"
+    return ""
+
+
+NON_TAPER_STYLES = {"Straight from Knee/Thigh", "Bootcut", "Wide Leg", "Boyfriend", "Baggy", "Flare",
+                    "Straight from Thigh"}
+TAPER_STYLES = {"Taper", "Tapered", "Skinny", "Barrel", "Straight from Knee"}
+
+
+def inseam_style_from_inseam(inseam: str, jean_style: str, petite: bool) -> str:
+    """Inseam Style when every other rule left it blank (2026-12 spec).
+    A Jean Style in neither list (or blank) gets no Inseam Style."""
+    try:
+        n = Decimal(inseam)
+    except Exception:  # noqa: BLE001
+        return ""
+    if jean_style in NON_TAPER_STYLES:
+        crop, full = (Decimal(25), Decimal(28)) if petite else (Decimal(27), Decimal(30))
+        if n <= crop: return "Cropped"
+        if n < full: return "Ankle"
+        return "Full Length"
+    if jean_style in TAPER_STYLES:
+        low, high = (Decimal("25.5"), Decimal(27)) if petite else (Decimal(27), Decimal(29))
+        if n < low: return "Cropped"
+        if n <= high: return "Ankle"
+        return "Full Length"
     return ""
 
 
@@ -1288,15 +1530,6 @@ def determine_inseam_label_multi(inseam_style: str, jean_style: str, inseam: str
     return ""
 
 
-def multi_inseam_check(style_id: str, inseam: str) -> str:
-    """
-    Step 1 of the multi-inseam spec: Multi_inseam_check is Style Id
-    concatenated with Inseam (e.g. 8435253805229 + "30" ->
-    "843525380522930"). Internal only -- never written to the CSV.
-    """
-    return f"{(style_id or '').strip()}{(inseam or '').strip()}"
-
-
 def _check_sort_key(inseam: str) -> tuple:
     """
     Sort key ranking one style's Multi_inseam_check values smallest ->
@@ -1313,213 +1546,605 @@ def _check_sort_key(inseam: str) -> tuple:
         return (1, Decimal(0), (inseam or "").strip())
 
 
-def add_product_descriptor(product: str, word: str) -> str:
-    """
-    Insert `word` ("PETITE"/"LONG") into Product just before the "|"
-    separator, e.g. "LEO JEAN | BLUE" -> "LEO JEAN LONG | BLUE".
-    No-op if the pre-"|" portion already carries that word, or if there is
-    nothing to add. Products without a "|" get the word appended.
-    """
-    if not word or not product:
+# =============================================================================
+# Names: Product, Product Title Alt, Style Name, Variant Title
+# Built from STAUD_NAMING.xlsx ('Keyword coding' tables, 'KEYWORD MAPPING'
+# formulas) with the matching rules of RAMY_BROOK_NAME_GENERATION.md
+# (whole-word, case-insensitive, sub-matches dropped, labels joined in
+# workbook order).
+# =============================================================================
+NAME_SEP = " | "            # joins the segments of Product Title Alt / Variant Title
+TITLE_COLOR_SEP = "|"       # STAUD titles: "Gus Relaxed Jean | Amethyst"
+
+# Style Name rule. "workbook" = the naming workbook's STYLE NAME formula
+# (name + jean-style adjective + Jean Style slot), which is what the check
+# file shows ("GUS RELAXED STRAIGHT", "JAMES BOYFRIEND"). "first_words" =
+# first word of Product + first word of Jean Style ("GUS STRAIGHT",
+# "JAMES TAPERED"). Waiting on Carrie to confirm which one.
+STYLE_NAME_RULE = "workbook"
+
+# Product: the Inseam Label goes after the name, before the colour.
+# The check file has no " | " in front of it ("GUS RELAXED JEAN LONG | AMETHYST").
+PRODUCT_LABEL_SEP = " "
+
+# Generated from STAUD_NAMING.xlsx 'Keyword coding' (keyword -> label), workbook order, trimmed.
+KW_ADJ: List[Tuple[str, str]] = [
+    ('Slim', 'Slim'), ('Standard', 'Standard'), ('Extreme', 'Extreme'), ('Relaxed', 'Relaxed'),
+    ('Curve', 'Curve'), ('Kick', 'Kick'), ('Mini', 'Mini'), ('True', 'True'), ('Micro', 'Micro'),
+    ('Oversized', 'Oversized'), ('Low Slung', 'Low Slung'), ('Wide', 'Wide'),
+]
+KW_JEAN_STYLE: List[Tuple[str, str]] = [
+    ('Wide', 'Wide Leg'), ('Palazzo', 'Palazzo'), ('Bootcut', 'Bootcut'), ('Cigarette', 'Cigarette'),
+    ('Straight Leg', 'Straight Leg'), ('Flares', 'Flare'), ('Barrel', 'Barrel'), ('Baggy', 'Baggy'),
+    ('Boot Cut', 'Bootcut'), ('Skinny', 'Skinny'), ('Wide Leg', 'Wide Leg'), ('Boyfriend', 'Boyfriend'),
+    ('Loose', 'Loose'), ('Parachute', 'Parachute'), ('Flare', 'Flare'), ('Straight', 'Straight'),
+    ('Tapered', 'Tapered'), ('Taper', 'Tapered'),
+]
+KW_INSEAM_LABEL: List[Tuple[str, str]] = [
+    ('Demi Petite', 'Petite'), ('Demi', 'Petite'), ('Petite', 'Petite'), ('Long', 'Long'),
+    ('X27 S', 'Petite'), ('Petite X27 S', 'Petite'), ('Long Inseam', 'Long'), ('Regular', 'Regular'),
+    ('Extended', 'Long'),
+]
+KW_RISE: List[Tuple[str, str]] = [
+    ('Super High Waist', 'Ultra High Rise'), ('Super High-Waist', 'Ultra High Rise'),
+    ('Ultra High Waist', 'Ultra High Rise'), ('Ultra High-Waist', 'Ultra High Rise'),
+    ('Super High Rise', 'Ultra High Rise'), ('Super High-Rise', 'Ultra High Rise'),
+    ('Super Low Waist', 'Ultra Low Rise'), ('Super Low-Waist', 'Ultra Low Rise'),
+    ('Ultra High Rise', 'Ultra High Rise'), ('Ultra High-Rise', 'Ultra High Rise'),
+    ('Ultra Low Waist', 'Ultra Low Rise'), ('Ultra Low-Waist', 'Ultra Low Rise'),
+    ('Super Low Rise', 'Ultra Low Rise'), ('Super Low-Rise', 'Ultra Low Rise'),
+    ('Ultra Low Rise', 'Ultra Low Rise'), ('Ultra Low-Rise', 'Ultra Low Rise'),
+    ('Stacked Waist', 'High Rise'), ('High Waisted', 'High Rise'), ('High-Waisted', 'High Rise'),
+    ('Low Waisted', 'Low Rise'), ('Low-Waisted', 'Low Rise'), ('Mid Waisted', 'Mid Rise'),
+    ('V-High Rise', 'High Rise'), ('High Waist', 'High Rise'), ('High-Waist', 'High Rise'),
+    ('Low Waised', 'Low Rise'), ('Super High', 'Ultra High Rise'), ('Super Low', 'Ultra Low Rise'),
+    ('High Rise', 'High Rise'), ('Highrise', 'High Rise'), ('High-Rise', 'High Rise'),
+    ('Low Waist', 'Low Rise'), ('Low-Waist', 'Low Rise'), ('Low Rise', 'Low Rise'), ('Low-Rise', 'Low Rise'),
+    ('Mid Rise', 'Mid Rise'), ('Mid-Rise', 'Mid Rise'), ('High', 'High Rise'), ('Low', 'Low Rise'),
+    ('Mid', 'Mid Rise'), ('Lo', 'Low Rise'),
+]
+KW_INSEAM_STYLE: List[Tuple[str, str]] = [
+    ('Cropped', 'Cropped'), ('Ankle', 'Ankle'), ('Crop', 'Cropped'), ('Sneaker', 'Sneaker'), ('Full', 'Full'),
+    ('Length', 'Length'),
+]
+KW_PRODUCT_LINE: List[Tuple[str, str]] = [
+    ('Dolly Joleans', 'Dolly Joleans'), ('Dolly', 'Dolly'), ('Super Compression', 'Super Compression'),
+    ('Light Compression', 'Light Compression'), ('Compression', 'Compression'),
+    ('Always Fits', 'Always Fits'), ('Soft Tech', 'Soft Tech'), ('Softtech', 'Soft Tech'),
+    ('Soft-Tech', 'Soft Tech'), ('Never Fades', 'Never Fade'), ('Never Fade', 'Never Fade'),
+    ('Power Stretch', 'Power Stretch'), ('Soft Sculpt', 'Soft Sculpt'), ('Soft Stretch', 'Soft Stretch'),
+    ('Better Than Leather', 'Better Than Leather'), ('Better Than Suede', 'Better Than Suede'),
+    ('Always Fit', 'Always Fits'), ('Jeanius', 'Jeanius'), ('Weightless', 'Weightless'),
+]
+KW_PULL_ON: List[Tuple[str, str]] = [
+    ('Pull On', 'Pull On'), ('Pullon', 'Pull On'), ('Pull-On', 'Pull On'),
+]
+KW_FABRIC: List[Tuple[str, str]] = [
+    ('Lightweight', 'Light Weight'), ('Light Weight', 'Light Weight'), ('Heavyweight', 'Heavy Weight'),
+    ('Heavy Weight', 'Heavy Weight'), ('Middleweight', 'Middle Weight'), ('Middle Weight', 'Middle Weight'),
+    ('Stretch', 'Stretch'), ('Vapor', 'Vapor'), ('Vegan', 'Vegan'), ('Faux', 'Faux'), ('Coated', 'Coated'),
+    ('Wax', 'Wax'), ('Selvedge', 'Selvage'), ('Selvage', 'Selvage'), ('Striped', 'Striped'),
+    ('Checkered', 'Checkered'), ('Plaid', 'Plaid'), ('Flag', 'Flag'), ('Crushed', 'Crushed'),
+    ('Krushed', 'Krushed'), ('Floral Print', 'Floral Print'), ('Leopard Print', 'Leopard Print'),
+    ('Leopard', 'Leopard'), ('Snake Print', 'Snake Print'), ('Snake', 'Snake'), ('Printed', 'Printed'),
+    ('Print', 'Print'), ('Flocked Denim', 'Flocked Denim'), ('Leather', 'Leather'),
+    ('Velvet Denim', 'Velvet Denim'), ('Leatherette', 'Leatherette'), ('Canvas', 'Canvas'),
+    ('Chiffon', 'Chiffon'), ('Corduroy', 'Corduroy'), ('Crochet', 'Crochet'), ('Flannel', 'Flannel'),
+    ('Flocked', 'Flocked'), ('Lite Linen', 'Lite Linen'), ('Linen', 'Linen'), ('Linnen', 'Linen'),
+    ('Mesh', 'Mesh'), ('Wool', 'Wool'), ('Ponte', 'Ponte'), ('Poplin', 'Poplin'), ('Velveteen', 'Velveteen'),
+    ('Velvet', 'Velvet'), ('Scuba', 'Scuba'), ('Silk', 'Silk'), ('Stone', 'Stone'), ('Lurex', 'Lurex'),
+    ('Suede', 'Suede'), ('Terry', 'Terry'), ('Twill', 'Twill'), ('Denim', 'Denim'), ('Rinse', 'Rinse'),
+    ('Wash', 'Wash'),
+]
+KW_TYPE: List[Tuple[str, str]] = [
+    ('Jeans', 'Jean'), ('Pants', 'Pants'), ('Pant', 'Pants'), ('Jean', 'Jean'),
+]
+KW_TYPE2: List[Tuple[str, str]] = [
+    ('Leggings', 'Leggings'), ('Trousers', 'Trousers'), ('Sweatpants', 'Sweatpants'), ('Trouser', 'Trousers'),
+]
+KW_STYLING: List[Tuple[str, str]] = [
+    ('With', 'With'), ('W/', 'W'), ('W /', 'W'), ('W', 'W'), ('Stirrup', 'Stirrup'),
+    ('Diamond Cut', 'Diamond Cut'), ('W Deep V Yoke', 'W Deep V Yoke'), ('V Waist', 'V Waist'),
+    ('Deep V', 'Deep V'), ('Cargo', 'Cargo'), ('Embellished', 'Embellished'), ('Embroidered', 'Embroidered'),
+    ('Shine', 'Shine'), ('Shiny', 'Shiny'), ('Paneled', 'Paneled'), ('Panelled', 'Paneled'),
+    ('Panneled', 'Paneled'), ('Color Block', 'Color Block'), ('Color Blocked', 'Color Blocked'),
+    ('Colorblock', 'Color Block'), ('Colorblocked', 'Color Blocked'), ('Combo', 'Combo'),
+    ('Contrast', 'Contrast'), ('Panel', 'Panel'), ('Smooth Matte', 'Smooth Matte'),
+    ('Button Front', 'Button Front'), ('Slit Front', 'Slit Front'), ('Side Seam Snaps', 'Side Seam Snaps'),
+    ('Twisted Outseam', 'Twisted Outseam'), ('Belted', 'Belted'), ('Drawstring', 'Drawstring'),
+    ('Elastic Waist', 'Elastic Waist'), ('Pintucked', 'Pintucked'), ('Vent', 'Vent'), ('Pleated', 'Pleated'),
+    ('Darted', 'Darted'), ('Stitched', 'Stitched'), ('Pleaty', 'Pleaty'), ('Seamed', 'Seamed'),
+    ('Pressed', 'Pressed'), ('Seam', 'Seam'), ('Seams', 'Seams'), ('Inset', 'Inset'),
+    ('Side Zip', 'Side Zip'), ('Zip', 'Zip'), ('Ripped', 'Ripped'), ('Trashed', 'Trashed'),
+    ('Patchwork', 'Patchwork'), ('Splatter', 'Splatter'), ('Reworked', 'Reworked'),
+    ('Distressed', 'Distressed'), ('Destroyed', 'Destroyed'), ('W Knee Slits', 'W Knee Slits'),
+    ('W Knee Rips', 'W Knee Rips'), ('Exposed', 'Exposed'), ('Repair', 'Repair'), ('Cut-Out', 'Cut Out'),
+    ('Patch', 'Patch'), ('Knee', 'Knee'), ('Slits', 'Slits'), ('Rip', 'Rip'), ('Rips', 'Rips'),
+    ('Braided', 'Braided'), ('Embroidered Floral', 'Floral Embroidery'),
+    ('Floral Embroidery', 'Floral Embroidery'), ('Floral', 'Floral'), ('Lace', 'Lace'), ('Beaded', 'Beaded'),
+    ('Accent Hardware', 'Accent Hardware'), ('Hardware', 'Hardware'),
+    ('W/ Stud Detailing', 'W/ Stud Detailing'), ('Studded', 'Studded'), ('Sequin', 'Sequin'),
+    ('Stoned', 'Stoned'), ('Pearl', 'Pearl'), ('Crystal Stars', 'Crystal Stars'), ('Crystal', 'Crystal'),
+    ('Krystal', 'Krystal'), ('Sparkle', 'Sparkle'), ('Diamond', 'Diamond'), ('Rhinestone', 'Rhinestone'),
+    ('Star', 'Star'), ('Stars', 'Stars'), ('Fringe', 'Fringe'), ('Stripes', 'Stripes'), ('Stripe', 'Stripe'),
+    ('Embroidery', 'Embroidery'), ('Embellishment', 'Embellishment'), ('Detail', 'Detail'),
+    ('Trimmed', 'Trimmed'), ('Trim', 'Trim'), ('5-Pocket', '5 Pocket'), ('5 Pocket', '5 Pocket'),
+    ('W Darted Back Pocket', 'W Darted Back Pocket'), ('W Darted Back Pkt', 'W Darted Back Pkt'),
+    ('Split Pockets', 'Split Pockets'), ('Patch Pocket', 'Patch Pocket'), ('Welt Pocket', 'Welt Pocket'),
+    ('Back Pocket', 'Back Pocket'), ('Flap', 'Flap'), ('Pocket', 'Pocket'),
+    ('W Double Needle Trouser Hem', 'W Double Needle Trouser Hem'), ('Frayed Seams', 'Frayed Seams'),
+    ('Frayed Seam', 'Frayed Seam'), ('W Cuffed Hem', 'W Cuffed Hem'), ('Trouser Hem', 'Trouser Hem'),
+    ('Chewed', 'Chewed'), ('Cutoff', 'Cutoff'), ('Fray', 'Fray'), ('Rolled Hem', 'Rolled Hem'),
+    ('Hover Cuff', 'Hover Cuff'), ('Raw Hem', 'Raw Hem'), ('Raw', 'Raw'), ('Rolled', 'Rolled'),
+    ('Slice', 'Slice'), ('Slit', 'Slit'), ('Spliced', 'Spliced'), ('Split', 'Split'),
+    ('Step Fray', 'Step Fray'), ('Slit Hem', 'Slit Hem'), ('Wide Cuff', 'Wide Cuff'),
+    ('Wide Hem', 'Wide Hem'), ('Cuff', 'Cuff'), ('Cuffed', 'Cuffed'), ('Hem', 'Hem'),
+]
+
+
+LENGTH_WORDS = ("petite", "long", "regular")
+
+
+def clean_title_text(text: str) -> str:
+    """Light cleaning before any keyword table reads the name (naming doc 0.3)."""
+    t = unicodedata.normalize("NFKD", text or "")
+    t = "".join(ch for ch in t if not unicodedata.combining(ch))
+    t = t.replace("‘", "'").replace("’", "'").replace("“", '"').replace("”", '"')
+    t = re.sub(r"[–—]", " ", t)
+    t = re.sub(r"[﻿​‌‍ ]", " ", t)
+    t = t.replace("-", " ")
+    t = re.sub(r"\bboot\s*cut\b", "Bootcut", t, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _kw_pattern(keyword: str) -> "re.Pattern[str]":
+    words = clean_title_text(keyword).split()
+    body = r"\s+".join(re.escape(w) for w in words)
+    return re.compile(r"(?<![A-Za-z0-9])" + body + r"(?![A-Za-z0-9])", re.IGNORECASE)
+
+
+_KW_CACHE: Dict[str, "re.Pattern[str]"] = {}
+
+
+def match_category(name: str, table: Sequence[Tuple[str, str]]) -> Tuple[List[str], List[str]]:
+    """(labels, matched keywords) for one category. A match lying inside a
+    longer match of the same category is dropped (Straight inside Straight
+    Leg, Raw inside Raw Hem). Labels keep workbook order, no duplicates."""
+    found: List[Tuple[int, str, str, Tuple[int, int]]] = []
+    for i, (kw, label) in enumerate(table):
+        pat = _KW_CACHE.setdefault(kw, _kw_pattern(kw))
+        for m in pat.finditer(name):
+            found.append((i, kw, label, m.span()))
+    kept = [f for f in found
+            if not any(o is not f and o[3][0] <= f[3][0] and f[3][1] <= o[3][1]
+                       and (o[3][1] - o[3][0]) > (f[3][1] - f[3][0]) for o in found)]
+    labels: List[str] = []
+    keywords: List[str] = []
+    for _, kw, label, _ in sorted(kept, key=lambda f: f[0]):
+        if label.lower() not in (x.lower() for x in labels):
+            labels.append(label)
+        if kw not in keywords:
+            keywords.append(kw)
+    return labels, keywords
+
+
+def split_title(title: str, color_option: str) -> Tuple[str, str]:
+    """(name part, colour) of a STAUD title. Colour = text after the "|",
+    else the variant's colour option."""
+    head, sep, tail = (title or "").partition(TITLE_COLOR_SEP)
+    colour = tail.strip() if sep and tail.strip() else (color_option or "").strip()
+    return head.strip(), colour
+
+
+def name_parts(title: str, color_option: str = "") -> Dict[str, Any]:
+    """Every keyword slot of one product title (before Jean Style is known)."""
+    raw_name, colour = split_title(title, color_option)
+    name = clean_title_text(raw_name)
+    slots: Dict[str, str] = {}
+    removed: List[str] = []
+    for key, table in (("adj", KW_ADJ), ("js_label", KW_JEAN_STYLE), ("length", KW_INSEAM_LABEL),
+                       ("rise", KW_RISE), ("inseam_style", KW_INSEAM_STYLE), ("product_line", KW_PRODUCT_LINE),
+                       ("pull_on", KW_PULL_ON), ("fabric", KW_FABRIC), ("type", KW_TYPE), ("type2", KW_TYPE2),
+                       ("styling", KW_STYLING)):
+        labels, kws = match_category(name, table)
+        if key == "adj":
+            labels = [l for l in labels if l.lower() != "wide"]  # set below once the Jean Style label is known
+        slots[key] = " ".join(labels)
+        removed.extend(kws + labels)
+    # Workbook column D: "Wide" is a jean-style adjective only next to Palazzo.
+    if slots["js_label"].lower() == "palazzo" and _kw_pattern("Wide").search(name):
+        slots["adj"] = " ".join(x for x in (slots["adj"], "Wide") if x)
+    gone = {w.lower() for phrase in removed for w in clean_title_text(phrase).split()}
+    slots["whats_left"] = " ".join(w for w in name.split() if w.lower() not in gone)
+    slots["colour"] = clean_title_text(colour).replace("KHLOÉ", "KHLOE")
+    slots["name"] = name
+    return slots
+
+
+def jean_style_slot(parts: Dict[str, Any], jean_style: str, whole_wide_leg: bool) -> str:
+    """Title label if the title has one; else the resolved Jean Style:
+    "Wide Leg" whole in the Alt (whole_wide_leg), otherwise its first word."""
+    if parts["js_label"]:
+        return parts["js_label"]
+    if not jean_style:
+        return ""
+    if whole_wide_leg and jean_style == "Wide Leg":
+        return "Wide Leg"
+    return jean_style.split(" ")[0]
+
+
+def _join(*items: str) -> str:
+    return " ".join(x.strip() for x in items if x and x.strip())
+
+
+def _fix_90s(text: str) -> str:
+    return re.sub(r"'?90'?S\b", "90s", text, flags=re.IGNORECASE)
+
+
+def pre_title(parts: Dict[str, Any], jean_style: str) -> str:
+    """Workbook 'VARIANT_TITLE_PRE' name segment (four branches)."""
+    p = parts
+    js = jean_style_slot(p, jean_style, whole_wide_leg=True)
+    line = p["product_line"]
+    if line.upper() == "ALWAYS FITS" or "DOLLY" in line.upper():
+        out = _join(line, p["whats_left"], p["adj"], js, p["pull_on"], p["rise"], p["styling"], p["fabric"],
+                    p["inseam_style"], p["type2"], p["type"])
+    elif not p["whats_left"] and not line:
+        out = _join(p["pull_on"], p["adj"], js, p["rise"], p["styling"], p["fabric"], p["inseam_style"],
+                    p["type2"], p["type"])
+    elif not p["whats_left"]:
+        out = _join(line, p["adj"], js, p["pull_on"], p["rise"], p["styling"], p["fabric"], p["inseam_style"],
+                    p["type2"], p["type"])
+    else:
+        out = _join(p["whats_left"], p["adj"], js, line, p["pull_on"], p["rise"], p["styling"], p["fabric"],
+                    p["inseam_style"], p["type2"], p["type"])
+    return _fix_90s(out).upper()
+
+
+def build_alt(parts: Dict[str, Any], jean_style: str, length: str) -> str:
+    segs = [pre_title(parts, jean_style), parts["colour"].upper(), (length or "").upper()]
+    return NAME_SEP.join(s for s in segs if s)
+
+
+def build_style_name(parts: Dict[str, Any], jean_style: str, product: str) -> str:
+    if STYLE_NAME_RULE == "first_words":
+        first = (product or "").split()[:1]
+        return _join(first[0] if first else "", (jean_style or "").split(" ")[0]).upper()
+    p = parts
+    js = jean_style_slot(p, jean_style, whole_wide_leg=False)
+    draft = _join(p["whats_left"], p["adj"], js, p["product_line"], p["pull_on"], p["type2"]).upper()
+    label = p["js_label"].upper()
+    if not draft:
+        name = _join(p["styling"], jean_style)
+    elif draft == label and not p["fabric"] and not p["styling"]:
+        name = _join(draft, p["type"])
+    elif draft == label:
+        name = _join(p["styling"] or p["fabric"], draft)
+    elif " " not in draft:
+        name = _join(p["styling"], draft)
+    else:
+        name = draft
+    return _fix_90s(name).upper()
+
+
+def build_product(title: str, length: str, has_inseam_option: bool) -> str:
+    """Product = the title in capitals; when the variant title has two "/"
+    (an Inseam option), the Inseam Label goes after the name, before the colour."""
+    product = (title or "").upper()
+    if not (has_inseam_option and length):
         return product
-    head, sep, tail = product.partition("|")
-    if contains_any(head, [word]):
+    head, sep, tail = product.partition(TITLE_COLOR_SEP)
+    if _kw_pattern(length).search(head):
         return product
-    head = f"{head.strip()} {word}".strip()
-    if not sep:
-        return head
-    return f"{head} | {tail.strip()}".strip()
+    head = f"{head.strip()}{PRODUCT_LABEL_SEP}{length.upper()}".strip()
+    return f"{head} {TITLE_COLOR_SEP} {tail.strip()}".strip() if sep else head
 
 
-def apply_multi_inseam_rules(rows: List[Dict[str, Any]]) -> None:
-    """
-    Multi-inseam Product / Inseam Label rules (2026-08-21 spec). Runs AFTER
-    the existing Product and Inseam Label rules and revises their output in
-    place.
+# =============================================================================
+# Option columns: which one is Color / Size / Inseam
+# =============================================================================
+COLOR_OPTION_NAMES = {"color", "colour", "colorway", "wash"}
+SIZE_ALPHA = {"XXS", "XS", "S", "M", "L", "XL", "XXL", "XXXL", "1X", "2X", "3X", "4X", "5X",
+              "1XL", "2XL", "3XL", "4XL", "5XL", "OS"}
+INSEAM_LETTERS = {"S", "R", "L"}
 
-    Step 1: build Multi_inseam_check (Style Id + Inseam) and reduce it to
-            the unique values per Style Id. Internal only -- not a CSV
-            column.
-    Step 2: a Style Id with more than one unique Multi_inseam_check is
-            multi_inseam. Rows with a blank Inseam don't count as an inseam
-            option (their check would just be the bare Style Id).
-    Step 3: revise Product -- add "PETITE"/"LONG" before the "|", first
-            from Size (3A), otherwise from the row's rank among its style's
-            inseams (3B).
-    Step 4: revise Inseam Label -- Regular override (4A) and the
-            multi_inseam rank labels (4B), but only for rows that did NOT
-            already resolve as Petite/Long/Tall from the ORIGINAL product
-            title or the size suffix, which stay locked.
 
-    Styles with 4+ distinct inseams are left alone: the spec defines rank
-    rules for 2 and 3 inseams only, and guessing a middle-rank scheme
-    beyond that would invent behavior rather than implement it.
-    """
-    checks_by_style: Dict[str, Dict[str, str]] = defaultdict(dict)
-    for r in rows:
-        inseam = (r["Inseam"] or "").strip()
-        if not inseam:
+def is_size_value(value: str) -> bool:
+    """00, 0, 2...40, 15 Plus...32 Plus, XS-5XL, ranges like 00-4 / 14-18 Plus."""
+    v = re.sub(r"\s+", " ", (value or "").strip().upper())
+    if v in SIZE_ALPHA:
+        return True
+    if re.fullmatch(r"00|\d{1,2}(?: PLUS)?", v):
+        return v == "00" or int(v.split()[0]) <= 40
+    return re.fullmatch(r"\d{1,2}\s*-\s*\d{1,2}(?: PLUS)?", v) is not None
+
+
+def _num(value: str) -> Optional[float]:
+    m = re.match(r"(\d+(?:\.\d+)?)", (value or "").strip())
+    return float(m.group(1)) if m else None
+
+
+def classify_options(option_names: Sequence[str], variant_values: Sequence[Sequence[str]],
+                     label: str = "") -> Tuple[Optional[int], Optional[int], Optional[int]]:
+    """(color_idx, size_idx, inseam_idx), judged across ALL the product's variants.
+
+    Size = the column with the wider range whose values are sizes. Inseam =
+    a column of 2-3 numbers between 24 and 37 (or of S/R/L only). When the
+    two number columns have the same count, the later option is Inseam.
+    "S"/"L" are sizes only when no other option column contains a number."""
+    n = len(option_names)
+    columns = [[(vals[i] if i < len(vals) else "") for vals in variant_values] for i in range(n)]
+    distinct = [list(dict.fromkeys(v.strip() for v in col if v and v.strip())) for col in columns]
+
+    color_idx = next((i for i, nm in enumerate(option_names) if (nm or "").strip().lower() in COLOR_OPTION_NAMES), None)
+    others = [i for i in range(n) if i != color_idx and distinct[i]]
+    if color_idx is None:
+        non_size = [i for i in others if not all(is_size_value(v) or _num(v) is not None for v in distinct[i])
+                    and not {v.upper() for v in distinct[i]} <= INSEAM_LETTERS]
+        if non_size:
+            color_idx = non_size[0]
+            others.remove(color_idx)
+
+    inseam_idx: Optional[int] = None
+    for i in others:
+        vals = {v.upper() for v in distinct[i]}
+        if not vals <= INSEAM_LETTERS:
             continue
-        # Step 1: keyed by check, so duplicates collapse to unique values.
-        checks_by_style[r["Style Id"]][multi_inseam_check(r["Style Id"], inseam)] = inseam
+        other_numeric = any(_num(v) is not None for j in others if j != i for v in distinct[j])
+        if "R" not in vals and not other_numeric:
+            continue   # S / L here are sizes
+        inseam_idx = i
+        break
 
-    ranked_by_style: Dict[str, List[str]] = {
-        sid: sorted(checks, key=lambda c: _check_sort_key(checks[c]))
-        for sid, checks in checks_by_style.items()
+    numeric_cols = [i for i in others if all(_num(v) is not None for v in distinct[i])]
+    if inseam_idx is None and len(numeric_cols) >= 2:
+        def inseam_like(i: int) -> bool:
+            nums = [_num(v) for v in distinct[i]]
+            return 2 <= len(nums) <= 3 and all(x is not None and 24 <= x <= 37 for x in nums)
+
+        a, b = numeric_cols[0], numeric_cols[1]
+        if len(distinct[a]) == len(distinct[b]):
+            inseam_idx = b if inseam_like(b) else (a if inseam_like(a) else None)
+        else:
+            fewer = a if len(distinct[a]) < len(distinct[b]) else b
+            if inseam_like(fewer):
+                inseam_idx = fewer
+        if inseam_idx is not None:
+            size_col = a if inseam_idx == b else b
+            pairs = {(vals[size_col], vals[inseam_idx]) for vals in variant_values
+                     if len(vals) > max(size_col, inseam_idx)}
+            missing = [(sz, ins) for sz in distinct[size_col] for ins in distinct[inseam_idx] if (sz, ins) not in pairs]
+            if missing:
+                logging.info("%s: inseam option is not paired with every size (%s missing)", label, len(missing))
+    elif inseam_idx is None and len(numeric_cols) == 1 and len(others) >= 2:
+        # one number column next to a letter-size column: inseam if it looks like one
+        i = numeric_cols[0]
+        nums = [_num(v) for v in distinct[i]]
+        if 2 <= len(nums) <= 3 and all(x is not None and 24 <= x <= 37 for x in nums) \
+                and any(all(is_size_value(v) for v in distinct[j]) for j in others if j != i):
+            inseam_idx = i
+
+    remaining = [i for i in others if i != inseam_idx]
+    sized = [i for i in remaining if all(is_size_value(v) for v in distinct[i])] or remaining
+    size_idx = max(sized, key=lambda i: (len(distinct[i]), -i)) if sized else None
+    if color_idx is None:
+        rest = [i for i in remaining if i != size_idx]
+        color_idx = rest[0] if rest else None
+    return color_idx, size_idx, inseam_idx
+
+
+# =============================================================================
+# Quantities when GraphQL is blocked
+# =============================================================================
+_FALLBACK_QTY: Dict[str, Optional[Dict[str, int]]] = {}
+
+
+def _qty_key(options: Sequence[Any]) -> str:
+    return " / ".join(str(o or "").strip().lower() for o in options if str(o or "").strip())
+
+
+def _qty_from_variants(variants: Sequence[dict]) -> Dict[str, int]:
+    out: Dict[str, int] = {}
+    for v in variants or []:
+        qty = v.get("inventory_quantity")
+        if qty is None:
+            continue
+        opts = v.get("options") or [v.get("option1"), v.get("option2"), v.get("option3")]
+        out[_qty_key(opts)] = int(qty)
+        if v.get("id"):
+            out[f"id:{v['id']}"] = int(qty)
+    return out
+
+
+def _json_object_after(html: str, marker: str) -> Optional[dict]:
+    i = html.find(marker)
+    if i < 0:
+        return None
+    start = html.find("{", i)
+    if start < 0:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(html[start:])
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        return None
+
+
+def fallback_quantities(handle: str, pdp_html: str) -> Dict[str, int]:
+    """Quantity Available per variant without GraphQL, in Carrie's order:
+    the product .json, the product .js, then the product page's
+    _BISConfig.product and Subify-config. Keyed by the variant's options
+    ("archive / 23 / 31") and by "id:<variant id>"."""
+    if handle in _FALLBACK_QTY:
+        return _FALLBACK_QTY[handle] or {}
+    sources = []
+    text = fetch_page(f"/products/{handle}.json", "json")
+    if text:
+        try:
+            sources.append((".json", ((json.loads(text) or {}).get("product") or {}).get("variants") or []))
+        except ValueError:
+            pass
+    text = fetch_page(f"/products/{handle}.js", "json")
+    if text:
+        try:
+            sources.append((".js", (json.loads(text) or {}).get("variants") or []))
+        except ValueError:
+            pass
+    for name, marker in (("_BISConfig.product", "_BISConfig.product ="), ("Subify-config", "SubifyConfig.product =")):
+        obj = _json_object_after(pdp_html or "", marker)
+        if obj:
+            sources.append((name, obj.get("variants") or []))
+    for name, variants in sources:
+        qty = _qty_from_variants(variants)
+        if qty:
+            logging.info("Quantity Available for %s read from %s", handle, name)
+            _FALLBACK_QTY[handle] = qty
+            return qty
+    logging.warning("No quantity source worked for %s (.json, .js, _BISConfig, Subify)", handle)
+    _FALLBACK_QTY[handle] = None
+    return {}
+
+
+def _strip_html(html: str) -> str:
+    return re.sub(r"\s+", " ", BeautifulSoup(html or "", "html.parser").get_text(" ")).strip()
+
+
+def product_from_json(handle: str) -> Optional[dict]:
+    """A product in GraphQL's shape, read from the site's /products/<handle>.json
+    (used only when GraphQL is blocked)."""
+    text = fetch_page(f"/products/{handle}.json", "json")
+    if not text:
+        return None
+    try:
+        p = (json.loads(text) or {}).get("product") or {}
+    except ValueError:
+        return None
+    if not p:
+        return None
+    option_names = [o.get("name") or "" for o in p.get("options") or []]
+    variants = []
+    for v in p.get("variants") or []:
+        qty = v.get("inventory_quantity")
+        compare = v.get("compare_at_price")
+        variants.append({
+            "id": f"gid://shopify/ProductVariant/{v.get('id')}",
+            "title": v.get("title") or "",
+            "sku": v.get("sku") or "",
+            "barcode": v.get("barcode") or "",
+            "availableForSale": bool((qty or 0) > 0 or v.get("inventory_policy") == "continue"),
+            "quantityAvailable": qty,
+            "price": {"amount": v.get("price")},
+            # Same as GraphQL: a 0 compare price stays 0 (GraphQL sends 0.0, not null).
+            "compareAtPrice": {"amount": compare if compare not in (None, "") else "0.0"},
+            "selectedOptions": [{"name": nm, "value": v.get(f"option{i + 1}") or ""}
+                                for i, nm in enumerate(option_names)],
+        })
+    tags = p.get("tags") or ""
+    return {
+        "id": f"gid://shopify/Product/{p.get('id')}",
+        "handle": p.get("handle") or handle,
+        "title": p.get("title") or "",
+        "productType": p.get("product_type") or "",
+        "tags": [t.strip() for t in tags.split(",") if t.strip()] if isinstance(tags, str) else list(tags),
+        "vendor": p.get("vendor") or "",
+        "description": _strip_html(p.get("body_html") or ""),
+        "publishedAt": p.get("published_at"),
+        "createdAt": p.get("created_at"),
+        "updatedAt": p.get("updated_at"),
+        "totalInventory": sum(int(v.get("inventory_quantity") or 0) for v in p.get("variants") or []),
+        "onlineStoreUrl": f"{SITE_HOST}/products/{p.get('handle') or handle}",
+        "featuredImage": {"url": (p.get("image") or {}).get("src") or ""},
+        "options": [{"name": o.get("name"), "values": o.get("values") or []} for o in p.get("options") or []],
+        "variants": {"nodes": variants},
     }
 
-    for r in rows:
-        original_product = r["Product"] or ""
-        # Length suffix only -- an alpha size ("L", "XL") is not a length.
-        size_suffix = size_length_suffix(r["Size"])
-        ranked = ranked_by_style.get(r["Style Id"], [])
-        multi_inseam = len(ranked) > 1  # Step 2
-        check = multi_inseam_check(r["Style Id"], r["Inseam"]) if (r["Inseam"] or "").strip() else ""
 
-        title_is_petite = contains_any(original_product, ["petite"])
-        title_is_long = contains_any(original_product, ["long"])
-        title_is_tall = contains_any(original_product, ["tall"])
+# =============================================================================
+# Inseam Label Multi
+# =============================================================================
+def fetch_inseam_siblings(html: str) -> Optional[List[str]]:
+    """The Inseam choices on a product page (dropdown or radio buttons
+    labelled "Inseam"). None = page not readable (not counted as checked);
+    [] = page read, no Inseam choice (a single length)."""
+    if not html or html_looks_blocked(html):
+        return None
+    soup = BeautifulSoup(html, "lxml")
+    for label in soup.select("label[for^='Option-template--']"):
+        if label.get_text(" ", strip=True).lower().startswith("inseam"):
+            select = soup.find(id=label.get("for"))
+            if select is not None:
+                # skip the "Select Your Inseam" placeholder (value="", disabled)
+                return [o.get("value") or o.get_text(" ", strip=True) for o in select.find_all("option")
+                        if o.get("value") and not o.has_attr("disabled")]
+    for fs in soup.find_all("fieldset"):
+        legend = fs.find("legend")
+        if legend and legend.get_text(" ", strip=True).lower().startswith("inseam"):
+            return [inp.get("value") or "" for inp in fs.find_all("input", attrs={"type": "radio"})]
+    return []
 
-        # ---- Step 3A: Product descriptor from Size ----
-        descriptor = ""
-        if size_suffix == "P":
-            descriptor = "PETITE"
-        elif size_suffix in {"L", "T"}:
-            descriptor = "LONG"
 
-        # ---- Step 3B: Product descriptor from multi_inseam rank ----
-        # Size (3A) wins, and a title that already declares Petite/Long/Tall
-        # is left alone rather than being given a contradicting descriptor.
-        if not descriptor and multi_inseam and check and not (title_is_petite or title_is_long or title_is_tall):
-            if len(ranked) == 2:
-                if check == ranked[-1]:
-                    descriptor = "LONG"
-            elif len(ranked) == 3:
-                if check == ranked[-1]:
-                    descriptor = "LONG"
-                elif check == ranked[0]:
-                    descriptor = "PETITE"
+def _alt_base_and_length(alt: str) -> Tuple[str, str]:
+    parts = [p.strip() for p in (alt or "").split(NAME_SEP.strip())]
+    if len(parts) > 1:
+        last = parts[-1]
+        if any(last.lower() == w or last.lower().startswith(w) for w in LENGTH_WORDS):
+            return NAME_SEP.join(parts[:-1]), last
+    return NAME_SEP.join(parts), ""
 
-        r["Product"] = add_product_descriptor(original_product, descriptor)
 
-        # ---- Step 4: Inseam Label ----
-        # Locked: anything that already resolved Petite/Long/Tall from the
-        # ORIGINAL title or the size suffix (i.e. as evaluated before Step 3
-        # rewrote Product) keeps whatever Inseam Label it has.
-        locked = (
-            title_is_petite or size_suffix == "P"
-            or title_is_long or size_suffix == "L"
-            or title_is_tall or size_suffix == "T"
-        )
-        if locked:
+def apply_inseam_label_multi(rows: List[Dict[str, Any]], pdp_html: Optional[Dict[str, str]]) -> None:
+    """Steps 0-3 of the Inseam Label Multi spec. Promotes to Multi, never demotes."""
+    for row in rows:                                   # Step 0
+        row["Inseam Label Multi"] = "Single"
+
+    by_base: Dict[str, Set[str]] = defaultdict(set)     # Step 1
+    for row in rows:
+        base, length = _alt_base_and_length(row["Product Title Alt"])
+        by_base[base.upper()].add(length.split(" ")[0].lower())
+    for row in rows:
+        base, _ = _alt_base_and_length(row["Product Title Alt"])
+        if len(by_base[base.upper()]) > 1:
+            row["Inseam Label Multi"] = "Multi"
+    logging.info("Inseam Label Multi step 1: %s of %s rows Multi", sum(r["Inseam Label Multi"] == "Multi" for r in rows),
+                 len(rows))
+
+    if pdp_html is None:                                # early exit: no product pages, step 1 is final
+        return
+    # Step 2 - ask the product page about rows step 1 could not settle.
+    pending = sorted({r["Handle"] for r in rows
+                      if r["Inseam Label Multi"] == "Single" and _alt_base_and_length(r["Product Title Alt"])[1]})
+    logging.info("Inseam Label Multi step 2: %s handle(s) to check on the product page", len(pending))
+    unchecked: List[str] = []
+    for handle in pending:
+        handle_rows = [r for r in rows if r["Handle"] == handle]
+        if handle_rows and handle_rows[0]["Inseam Label Multi"] == "Multi":
             continue
+        siblings = fetch_inseam_siblings(pdp_html.get(handle, ""))
+        if siblings is None:
+            unchecked.append(handle)
+            continue
+        if not siblings:
+            continue
+        families = {(r["_title_key"], r["_color_key"]) for r in handle_rows}
+        changed = 0
+        for r in rows:
+            if (r["_title_key"], r["_color_key"]) in families and r["Inseam Label Multi"] != "Multi":
+                r["Inseam Label Multi"] = "Multi"
+                changed += 1
+        logging.info("Inseam Label Multi: %s shows an Inseam choice (%s) -> %s row(s) set to Multi",
+                     handle, ", ".join(siblings), changed)
+    if unchecked:
+        logging.warning("Inseam Label Multi: %s product page(s) could not be read, so were NOT checked: %s",
+                        len(unchecked), ", ".join(unchecked))
 
-        # Part 4A
-        if contains_any(original_product, ["regular"]) or size_suffix == "R":
-            r["Inseam Label"] = "Regular"
+    for row in rows:                                    # Step 3
+        base, length = _alt_base_and_length(row["Product Title Alt"])
+        if row["Inseam Label Multi"] == "Multi" and not length:
+            row["Product Title Alt"] = f"{row['Product Title Alt']}{NAME_SEP}REGULAR"
+            row["Inseam Label"] = "Regular"
+        elif row["Inseam Label Multi"] == "Single" and length:
+            row["Product Title Alt"] = base
 
-        # Part 4B -- rank within the style overrides jean style / inseam value
-        if multi_inseam and check:
-            if len(ranked) == 2:
-                r["Inseam Label"] = "Long" if check == ranked[-1] else "Regular"
-            elif len(ranked) == 3:
-                if check == ranked[-1]:
-                    r["Inseam Label"] = "Long"
-                elif check == ranked[0]:
-                    r["Inseam Label"] = "Petite"
-                else:
-                    r["Inseam Label"] = "Regular"
-
-
-def apply_style_name_editing_rules(rows: List[Dict[str, Any]]) -> None:
-    """
-    Style Name editing rules, Step 4 (applied in order, 2026-08-03 spec).
-    Mutates `rows` in place.
-
-    Rule 1: consolidate near-duplicate Style Names -- e.g. the brand
-    slightly renamed a style over time so it no longer matches its
-    siblings. Within products sharing the same first Style-Name word,
-    if names disagree, adopt the MOST FREQUENT name for any product
-    whose Jean Style matches the dominant Jean Style of that most-
-    frequent name's group. Products with "MATERNITY" in the title are
-    exempt (their Style Name is never touched by this rule).
-
-    Rule 2: if a Style Name resolved to a single word:
-      a. look for other (post-Rule-1) Style Names starting with that
-         word whose Jean Style matches this product's -- if found,
-         adopt the most common such name;
-      b. else if no other Style Name starts with that word, append
-         the first word of this product's Jean Style;
-      c. else (Jean Style is blank) leave the single word as-is.
-      NOTE: if candidates exist in (a) but none share this product's
-      Jean Style, we leave the name as-is rather than falling through
-      to (b) -- the spec doesn't define that case, and guessing here
-      risked bolting an unrelated Jean Style word onto a real match
-      that just didn't clear the Jean Style bar.
-
-    Both rules operate once per PRODUCT (Style Id), then the resolved
-    name is propagated to every variant row of that product.
-    """
-    by_product_id: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    for r in rows:
-        by_product_id[r["Style Id"]].append(r)
-    reps: Dict[str, Dict[str, Any]] = {pid: grp[0] for pid, grp in by_product_id.items()}
-
-    # Rule 1 — only considers MULTI-word names. Single-word names are
-    # Rule 2's job; if Rule 1 grouped by first word without this
-    # restriction, a genuine single-word style like "FELIX" would get
-    # swallowed into a merge with an unrelated "FELIX WIDE" simply for
-    # sharing a first word, before Rule 2 ever got a chance to run its
-    # own (different) single-word logic on it.
-    first_word_groups: Dict[str, List[str]] = defaultdict(list)
-    for pid, rep in reps.items():
-        sn = rep["Style Name"]
-        if sn and " " in sn:
-            first_word_groups[sn.split(" ")[0]].append(pid)
-
-    for fw, pids in first_word_groups.items():
-        names = [reps[pid]["Style Name"] for pid in pids]
-        if len(set(names)) <= 1:
-            continue  # already consistent, nothing to consolidate
-        most_common_name, _ = Counter(names).most_common(1)[0]
-        dominant_js_counts = Counter(
-            reps[pid]["Jean Style"] for pid in pids
-            if reps[pid]["Style Name"] == most_common_name and reps[pid]["Jean Style"]
-        )
-        dominant_js = dominant_js_counts.most_common(1)[0][0] if dominant_js_counts else None
-        for pid in pids:
-            rep = reps[pid]
-            if rep["Style Name"] == most_common_name:
-                continue
-            if "MATERNITY" in (rep["Product"] or "").upper():
-                continue
-            if dominant_js and rep["Jean Style"] == dominant_js:
-                rep["Style Name"] = most_common_name
-
-    # Rule 2 (recompute candidates AFTER Rule 1's consolidation)
-    all_names_after_rule1 = [rep["Style Name"] for rep in reps.values() if rep["Style Name"]]
-    for pid, rep in reps.items():
-        sn = (rep["Style Name"] or "").strip()
-        if not sn or " " in sn:
-            continue  # not a single word
-        candidates = [n for n in all_names_after_rule1 if n != sn and n.split(" ")[0] == sn]
-        if candidates:
-            candidate_pids = [p for p in reps
-                              if reps[p]["Style Name"] in candidates
-                              and reps[p]["Jean Style"] == rep["Jean Style"]]
-            if candidate_pids:
-                matched_names = Counter(reps[p]["Style Name"] for p in candidate_pids)
-                rep["Style Name"] = matched_names.most_common(1)[0][0]
-            # else: candidates exist but none share this Jean Style --
-            # leave as-is (see note above).
-        elif rep["Jean Style"]:
-            rep["Style Name"] = f"{sn} {rep['Jean Style'].split(' ')[0]}".upper()
-        # else: Jean Style blank -> leave the single word as-is.
-
-    for pid, grp in by_product_id.items():
-        resolved = reps[pid]["Style Name"]
-        for r in grp:
-            r["Style Name"] = resolved
 
 
 def determine_color_standardized(tags: str, color: str) -> str:
@@ -1546,113 +2171,187 @@ def determine_stretch(desc: str) -> str:
     return ""
 
 
-def main(argv: Optional[List[str]] = None) -> None:
-    parser = argparse.ArgumentParser(description="STAUD inventory scraper")
-    parser.add_argument("--browser", action="store_true",
-                        help="read product pages through a real browser from the start")
-    args = parser.parse_args(argv)
-    configure_logging()
-    started = time.monotonic()
+def fetch_products(no_graphql: bool) -> Tuple[Dict[str, dict], bool]:
+    """Every product in COLLECTION_HANDLES, as GraphQL-shaped dicts, plus
+    whether GraphQL was used. If GraphQL is blocked (or --no-graphql), the
+    products are read from the site's own .json instead."""
     products_by_handle: Dict[str, dict] = {}
-    json_handles: set[str] = set()
+    json_handles: List[str] = []
+    graphql_ok = not no_graphql
+    if graphql_ok:
+        try:
+            for c in COLLECTION_HANDLES:
+                for prod in fetch_collection_products_graphql(c):
+                    if prod.get("handle"):
+                        products_by_handle[str(prod["handle"])] = prod
+        except Exception as exc:  # noqa: BLE001
+            logging.warning("GraphQL is not answering (%s). Reading products from the site's .json instead.", exc)
+            graphql_ok = False
+            products_by_handle.clear()
     for c in COLLECTION_HANDLES:
-        for p in fetch_collection_products_graphql(c):
-            h = str(p.get("handle") or "")
-            if h:
-                products_by_handle[h] = p
-        json_handles.update(fetch_collection_handles_json(c))
+        json_handles.extend(fetch_collection_handles_json(c))
+    json_handles = list(dict.fromkeys(h for h in json_handles if h))
 
-    missing = sorted(h for h in json_handles if h and h not in products_by_handle)
-    for h in missing:
-        p = fetch_product_by_handle(h)
-        if p:
-            products_by_handle[h] = p
+    missing = [h for h in json_handles if h not in products_by_handle]
+    if missing:
+        logging.info("%s handle(s) from products.json are not in the GraphQL results; reading them one by one",
+                     len(missing))
+    for i, h in enumerate(missing, start=1):
+        prod = None
+        if graphql_ok:
+            try:
+                prod = fetch_product_by_handle(h)
+            except Exception as exc:  # noqa: BLE001
+                logging.warning("GraphQL lookup failed for %s: %s", h, exc)
+        if prod is None and not graphql_ok:
+            # Filter by the listing first so we don't read .json for dresses and shoes.
+            if is_filtered(h, h.replace("-", " "), ALLOWED_PRODUCT_TYPE):
+                continue
+            prod = product_from_json(h)
+        if prod:
+            products_by_handle[h] = prod
+        if not graphql_ok and i % 10 == 0:
+            logging.info("Product .json %s/%s", i, len(missing))
+    return products_by_handle, graphql_ok
 
-    kept = [
-        (handle, product) for handle, product in products_by_handle.items()
-        if not is_filtered(handle, str(product.get("title") or ""), str(product.get("productType") or ""))
-    ]
-    logging.info("%s products found, %s jeans kept after filtering", len(products_by_handle), len(kept))
-    pdp_pages = fetch_all_product_pages([h for h, _ in kept], use_browser=args.browser)
 
-    rows: List[Dict[str, Any]] = []
+def build_rows(kept: List[Tuple[str, dict]], pdp_pages: Dict[str, str]) -> List[Dict[str, Any]]:
+    # ---- per product: description, size chart, name parts -------------------
+    infos: List[Dict[str, Any]] = []
     for handle, product in kept:
         title = str(product.get("title") or "")
-        ptype = str(product.get("productType") or "")
-
-        graph_desc = str(product.get("description") or "")
         pdp = parse_pdp_details(handle, pdp_pages.get(handle, ""))
-        details_text = pdp.get("details_text") or ""
-        rise_by_size = pdp.get("rise_map") or {}
-        inseam_by_size = pdp.get("inseam_map") or {}
-        inseam_defaults = {v for v in inseam_by_size.values() if v}
-        inseam_default = next(iter(inseam_defaults)) if len(inseam_defaults) == 1 else ""
-        inseam_mode = ""
-        if inseam_by_size:
-            counts = Counter(v for v in inseam_by_size.values() if v)
-            if counts:
-                mode_value, mode_count = counts.most_common(1)[0]
-                if mode_count / max(1, sum(counts.values())) >= 0.7:
-                    inseam_mode = mode_value
-        description = " ".join([x for x in [graph_desc, details_text] if x]).strip()
-        tags = ", ".join(product.get("tags") or [])
-        style = style_name(title)
+        description = pdp.get("details_text") or str(product.get("description") or "")
+        variants = (product.get("variants") or {}).get("nodes") or []
+        option_names = [str(o.get("name") or "") for o in product.get("options") or []] or \
+            [str(o.get("name") or "") for o in (variants[0].get("selectedOptions") if variants else []) or []]
+        values = [[next((str(o.get("value") or "") for o in v.get("selectedOptions") or [] if o.get("name") == nm), "")
+                   for nm in option_names] for v in variants]
+        color_idx, size_idx, inseam_idx = classify_options(option_names, values, label=handle)
+        parts = name_parts(title)
+        infos.append({
+            "handle": handle, "product": product, "title": title, "desc": description,
+            "tags": ", ".join(product.get("tags") or []), "pdp": pdp, "variants": variants, "values": values,
+            "color_idx": color_idx, "size_idx": size_idx, "inseam_idx": inseam_idx, "parts": parts,
+            "draft_style_name": build_style_name(parts, "", title),
+        })
+
+    resolve_jean_styles(infos)
+
+    # ---- per variant ----------------------------------------------------------
+    rows: List[Dict[str, Any]] = []
+    for info in infos:
+        handle, product, title, description = info["handle"], info["product"], info["title"], info["desc"]
+        tags, jean_style = info["tags"], info["jean_style"]
+        rise_by_size = info["pdp"].get("rise_map") or {}
+        inseam_by_size = info["pdp"].get("inseam_map") or {}
+        kiwi_inseams = {v for v in inseam_by_size.values() if v}
+        kiwi_default = next(iter(kiwi_inseams)) if len(kiwi_inseams) == 1 else ""
+        desc_inseam = inseam_from_description(description)
+        handle_inseam = inseam_from_handle(handle)
         rise = parse_rise(description)
-        for variant in ((product.get("variants") or {}).get("nodes") or []):
-            option1 = option_value(variant, ["color", "option1"]) or ""
-            option2 = option_value(variant, ["size", "option2"]) or ""
-            option3 = option_value(variant, ["inseam", "length", "option3"]) or ""
-            option2_key = normalize_size_token(option2)
-            inseam = parse_inseam(description, option3)
-            if option2_key in inseam_by_size:
-                inseam = inseam_by_size[option2_key]
-            elif inseam_default:
-                inseam = inseam_default
-            if inseam_mode:
-                inseam = inseam_mode
-            jean_style = determine_jean_style(title, description, tags)
-            inseam_style = determine_inseam_style(title, handle, description, tags, jean_style, inseam)
-            rise_label = determine_rise_label(title, handle, description, tags)
+        rise_label = determine_rise_label(title, handle, description, tags)
+        style = build_style_name(info["parts"], jean_style, title)
+        qty_fallback: Optional[Dict[str, int]] = None
+        for variant, vals in zip(info["variants"], info["values"]):
+            pick = lambda idx: vals[idx] if idx is not None and idx < len(vals) else ""  # noqa: E731
+            color, size, inseam_option = pick(info["color_idx"]), pick(info["size_idx"]), pick(info["inseam_idx"])
+            size_key = normalize_size_token(size)
+            # Inseam: the variant's own option -> size chart -> description (METHOD 3) -> handle
+            if inseam_option:
+                inseam, inseam_source = inseam_from_option(inseam_option), "option"
+            elif size_key in inseam_by_size:
+                inseam, inseam_source = inseam_by_size[size_key], "size chart"
+            elif kiwi_default:
+                inseam, inseam_source = kiwi_default, "size chart"
+            elif desc_inseam:
+                inseam, inseam_source = desc_inseam, "description"
+            else:
+                inseam, inseam_source = handle_inseam, "handle" if handle_inseam else ""
+            qty = variant.get("quantityAvailable")
+            if qty is None:
+                if qty_fallback is None:
+                    qty_fallback = fallback_quantities(handle, pdp_pages.get(handle, ""))
+                vid = strip_gid(str(variant.get("id") or ""), "gid://shopify/ProductVariant/")
+                qty = qty_fallback.get(f"id:{vid}", qty_fallback.get(_qty_key(vals)))
             sku_brand = str(variant.get("sku") or "")
-            rise_for_row = rise_by_size.get(option2_key, rise)
-            row = {
+            rows.append({
                 "Style Id": strip_gid(str(product.get("id") or ""), "gid://shopify/Product/"),
                 "Handle": handle,
                 "Published At": format_date(product.get("publishedAt")),
                 "Created At": format_date(product.get("createdAt")),
-                "Product": title.upper(),
-                "Style Name": style,
-                "Product Type": ptype.title() if ptype else "",
+                "Updated At": format_date(product.get("updatedAt")),
+                "Product": "", "Product Title Alt": "", "Style Name": style,
+                "Product Type": str(product.get("productType") or "").title(),
                 "Tags": tags,
                 "Vendor": product.get("vendor") or "",
                 "Description": description,
-                "Variant Title": f"{title.split('|')[0].strip().upper()} / {str(variant.get('title') or '').replace(' / ', ' / ')}".strip(" /"),
-                "Color": option1,
-                "Size": option2,
-                "Rise": rise_for_row,
+                "Variant Title": "",
+                "Color": color,
+                "Size": size,
+                "Rise": rise_by_size.get(size_key, rise),
                 "Inseam": inseam,
                 "Price": to_price((variant.get("price") or {}).get("amount")),
                 "Compare at Price": to_price((variant.get("compareAtPrice") or {}).get("amount")),
                 "Available for Sale": str(bool(variant.get("availableForSale"))).upper(),
-                "Quantity Available": variant.get("quantityAvailable") if variant.get("quantityAvailable") is not None else "",
-                "Quantity of style": product.get("totalInventory") if product.get("totalInventory") is not None else "",
+                "Quantity Available": qty if qty is not None else "",
+                "Quantity of style": "",
                 "SKU - Shopify": strip_gid(str(variant.get("id") or ""), "gid://shopify/ProductVariant/"),
                 "SKU - Brand": sku_brand,
                 "Barcode": variant.get("barcode") or "",
                 "Image URL": ((product.get("featuredImage") or {}).get("url") or ""),
-                "SKU URL": product.get("onlineStoreUrl") or f"https://staud.clothing/products/{handle}",
+                "SKU URL": product.get("onlineStoreUrl") or f"{SITE_HOST}/products/{handle}",
                 "Jean Style": jean_style,
-                "Inseam Style": inseam_style,
-                "Inseam Label": "",  # computed later, after Inseam Style gaps are filled
+                "Inseam Style": determine_inseam_style(title, handle, description, tags, jean_style, inseam),
+                "Inseam Label": "",
+                "Inseam Label Multi": "",
                 "Rise Label": rise_label,
-                "Color - Standardized": determine_color_standardized(tags, option1),
+                "Color - Standardized": determine_color_standardized(tags, color),
                 "Stretch": determine_stretch(description),
-            }
-            rows.append(row)
+                # internal (not written)
+                "_title": title, "_parts": info["parts"], "_has_inseam_option": bool(inseam_option),
+                "_inseam_source": inseam_source, "_title_key": info["parts"]["name"].upper(),
+                "_color_key": info["parts"]["colour"].upper(),
+            })
+    return rows
 
-    apply_style_name_editing_rules(rows)
 
-    # style-level infer for missing rise/inseam style
+def apply_inseam_labels(rows: List[Dict[str, Any]]) -> None:
+    """Inseam Label, then the Inseam Style gaps (which need Petite), then
+    the 4+-inseam table (which needs Inseam Style).
+
+      1. A length word in the title (Petite / Long / Regular ...) or a size
+         ending in P / L / T.
+      2. Two or three inseams on one style + colour (Style Id): 2 -> the
+         shorter Regular, the longer Long; 3 -> Petite / Regular / Long.
+      3. One inseam: the existing single-inseam rule (it returns Regular
+         when nothing else applies, so a Single row is never blank)."""
+    inseams_by_style: Dict[str, Set[str]] = defaultdict(set)
+    for r in rows:
+        if (r["Inseam"] or "").strip():
+            inseams_by_style[r["Style Id"]].add(r["Inseam"].strip())
+    ranked = {sid: sorted(v, key=_check_sort_key) for sid, v in inseams_by_style.items()}
+
+    for r in rows:
+        title_name = r["_parts"]["name"]
+        title_length = r["_parts"]["length"]
+        suffix = size_length_suffix(r["Size"])
+        order = ranked.get(r["Style Id"], [])
+        inseam = (r["Inseam"] or "").strip()
+        if title_length:
+            r["Inseam Label"] = title_length.split(" ")[0]
+        elif suffix == "P":
+            r["Inseam Label"] = "Petite"
+        elif suffix in {"L", "T"}:
+            r["Inseam Label"] = "Long"
+        elif inseam and len(order) == 2:
+            r["Inseam Label"] = "Long" if inseam == order[-1] else "Regular"
+        elif inseam and len(order) == 3:
+            r["Inseam Label"] = ["Petite", "Regular", "Long"][order.index(inseam)]
+        elif len(order) <= 1:
+            r["Inseam Label"] = determine_inseam_label_single(title_name, r["Size"], r["Jean Style"], inseam)
+
+    # Inseam Style: same Style Name + same inseam, then the inseam thresholds.
     by_style: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for r in rows:
         by_style[r["Style Name"]].append(r)
@@ -1661,76 +2360,130 @@ def main(argv: Optional[List[str]] = None) -> None:
             peers = [x for x in by_style[r["Style Name"]] if x["Inseam Style"] and x["Inseam"] == r["Inseam"]]
             if peers and len({x["Inseam Style"] for x in peers}) == 1:
                 r["Inseam Style"] = peers[0]["Inseam Style"]
-        if not r["Rise Label"]:
-            peers = [x for x in by_style[r["Style Name"]] if x["Rise Label"] and x["Rise"] == r["Rise"]]
-            if peers and len({x["Rise Label"] for x in peers}) == 1:
-                r["Rise Label"] = peers[0]["Rise Label"]
-
-    # fill remaining gaps for required downstream columns
-    by_style_size_rise: Dict[tuple[str, str], str] = {}
     for r in rows:
-        key = (r["Style Name"], r["Size"])
-        if r["Rise"] and key not in by_style_size_rise:
-            by_style_size_rise[key] = r["Rise"]
+        if not r["Inseam Style"]:
+            petite = r["Inseam Label"] == "Petite" or contains_any(r["_title"], ["petite"])
+            r["Inseam Style"] = inseam_style_from_inseam(r["Inseam"], r["Jean Style"], petite)
 
-    # Determine, per style, how many DISTINCT inseam values genuinely
-    # exist -- this decides which Inseam Label rule set applies (single-
-    # inseam styles use title/size/jean-style heuristics; multi-inseam
-    # styles use the Inseam Style + Inseam-value table).
-    style_inseam_values: Dict[str, set] = defaultdict(set)
+    for r in rows:   # 4 or more inseams: the Inseam Style + inseam table
+        if not r["Inseam Label"]:
+            r["Inseam Label"] = determine_inseam_label_multi(r["Inseam Style"], r["Jean Style"], r["Inseam"]) or "Regular"
+
+
+def apply_names(rows: List[Dict[str, Any]], pdp_pages: Optional[Dict[str, str]]) -> None:
+    for r in rows:
+        r["Product"] = build_product(r["_title"], r["Inseam Label"], r["_has_inseam_option"])
+        # The length goes into the Alt only when the product itself shows one
+        # (an Inseam option, or a length word in the title); Inseam Label
+        # Multi then adds or removes it.
+        has_length = r["_has_inseam_option"] or bool(r["_parts"]["length"])
+        r["Product Title Alt"] = build_alt(r["_parts"], r["Jean Style"], r["Inseam Label"] if has_length else "")
+    apply_inseam_label_multi(rows, pdp_pages)
+    for r in rows:
+        r["Variant Title"] = NAME_SEP.join(x for x in (r["Product Title Alt"], (r["Size"] or "").upper()) if x)
+
+
+def apply_quantity_of_style(rows: List[Dict[str, Any]]) -> None:
+    """Quantity of style = the sum of Quantity Available over the rows that
+    share SKU_BRAND_NO_SIZE (SKU - Brand before its last "-")."""
+    def key(r: Dict[str, Any]) -> str:
+        sku = (r["SKU - Brand"] or "").strip()
+        return sku.rsplit("-", 1)[0] if "-" in sku else sku
+
+    totals: Dict[str, int] = defaultdict(int)
     for r in rows:
         try:
-            v = float(r["Inseam"]) if r["Inseam"] else None
+            totals[key(r)] += int(r["Quantity Available"] or 0)
         except (TypeError, ValueError):
-            v = None
-        if v is not None:
-            style_inseam_values[r["Style Name"]].add(v)
-
+            pass
     for r in rows:
-        if not r["Rise"]:
-            r["Rise"] = by_style_size_rise.get((r["Style Name"], r["Size"]), "")
-        if not r["Inseam Style"]:
-            try:
-                inseam_num = float(r["Inseam"]) if r["Inseam"] else None
-            except Exception:
-                inseam_num = None
-            if inseam_num is not None:
-                if inseam_num >= 30:
-                    r["Inseam Style"] = "Full Length"
-                elif inseam_num <= 28:
-                    r["Inseam Style"] = "Cropped"
-                else:
-                    r["Inseam Style"] = "Ankle"
+        r["Quantity of style"] = totals[key(r)] if key(r) else r["Quantity Available"]
+
+
+def main(argv: Optional[List[str]] = None) -> None:
+    parser = argparse.ArgumentParser(description="STAUD inventory scraper")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="do everything but write no CSV; print a preview instead")
+    parser.add_argument("--browser", action="store_true",
+                        help="read product pages through a real browser from the start")
+    parser.add_argument("--no-graphql", action="store_true",
+                        help="skip GraphQL and read products + quantities from the site's .json (tests the fallback)")
+    args = parser.parse_args(argv)
+    configure_logging()
+    started = time.monotonic()
+    logging.info("STAUD scrape started (%s)", "DRY RUN - no CSV will be written" if args.dry_run else "LIVE RUN")
+
+    products_by_handle, graphql_ok = fetch_products(args.no_graphql)
+    kept = [
+        (handle, product) for handle, product in products_by_handle.items()
+        if not is_filtered(handle, str(product.get("title") or ""), str(product.get("productType") or ""))
+    ]
+    logging.info("%s products found, %s jeans kept after filtering (source: %s)", len(products_by_handle), len(kept),
+                 "GraphQL" if graphql_ok else "site .json")
+    pdp_pages = fetch_all_product_pages([h for h, _ in kept], use_browser=args.browser)
+
+    rows = build_rows(kept, pdp_pages)
+    fill_rise_from_peers(rows)
+    apply_inseam_labels(rows)
+    apply_names(rows, pdp_pages)
+    apply_quantity_of_style(rows)
+    for r in rows:
         if not r["Compare at Price"]:
             r["Compare at Price"] = r["Price"]
-        if len(style_inseam_values.get(r["Style Name"], set())) > 1:
-            r["Inseam Label"] = determine_inseam_label_multi(r["Inseam Style"], r["Jean Style"], r["Inseam"])
-        else:
-            r["Inseam Label"] = determine_inseam_label_single(r["Product"], r["Size"], r["Jean Style"], r["Inseam"])
 
-    # Multi-inseam revisions to Product / Inseam Label (2026-08-21 spec).
-    # Runs last so it revises the output of the rules above.
-    apply_multi_inseam_rules(rows)
-
-    # dedupe
     deduped: List[Dict[str, Any]] = []
     seen = set()
     for r in rows:
         key = (r["Handle"], r["SKU - Shopify"])
-        if key in seen:
-            continue
-        seen.add(key)
-        deduped.append(r)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(r)
+    missing_qty = sorted({r["Handle"] for r in deduped if r["Quantity Available"] == ""})
+    if missing_qty:
+        logging.warning("Quantity Available is blank for %s handle(s): %s", len(missing_qty), ", ".join(missing_qty))
 
-    ts = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    if args.dry_run:
+        logging.info("DRY RUN preview: %s rows, %s handles", len(deduped), len({r["Handle"] for r in deduped}))
+        shown: Set[Tuple[str, str]] = set()
+        for r in deduped:
+            k = (r["Handle"], r["Inseam Label"])
+            if k in shown:
+                continue
+            shown.add(k)
+            logging.info("  %s | %s | %s | inseam %s (%s) | %s | %s", r["Product Title Alt"], r["Style Name"],
+                         r["Jean Style"], r["Inseam"], r["_inseam_source"], r["Inseam Style"], r["Inseam Label Multi"])
+        logging.info("DRY RUN complete in %s - nothing written. Run again without --dry-run to write the CSV.",
+                     fmt_duration(time.monotonic() - started))
+        return
+
+    ts = central_now().strftime("%Y-%m-%d_%H-%M-%S")
     out = OUTPUT_DIR / f"{BRAND}_{ts}.csv"
     with out.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=CSV_HEADERS)
+        writer = csv.DictWriter(f, fieldnames=CSV_HEADERS, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(deduped)
     logging.info("Rows written: %s", len(deduped))
     logging.info("CSV written: %s", out)
     logging.info("Finished in %s", fmt_duration(time.monotonic() - started))
+
+
+def fill_rise_from_peers(rows: List[Dict[str, Any]]) -> None:
+    """Blank Rise / Rise Label from rows of the same Style Name (unchanged rules)."""
+    by_style: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        by_style[r["Style Name"]].append(r)
+    for r in rows:
+        if not r["Rise Label"]:
+            peers = [x for x in by_style[r["Style Name"]] if x["Rise Label"] and x["Rise"] == r["Rise"]]
+            if peers and len({x["Rise Label"] for x in peers}) == 1:
+                r["Rise Label"] = peers[0]["Rise Label"]
+    first_rise: Dict[Tuple[str, str], str] = {}
+    for r in rows:
+        if r["Rise"]:
+            first_rise.setdefault((r["Style Name"], r["Size"]), r["Rise"])
+    for r in rows:
+        if not r["Rise"]:
+            r["Rise"] = first_rise.get((r["Style Name"], r["Size"]), "")
 
 
 if __name__ == "__main__":
