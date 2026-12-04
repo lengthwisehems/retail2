@@ -1270,17 +1270,20 @@ def jean_style_from_title(title: str, desc: str) -> str:
 def jean_style_from_description(desc: str) -> str:
     """Jean Style ladder, Step 2 - the description.
 
-    Three lines of the 2026-12 spec were incomplete, so they are left out
-    rather than guessed (see the questions for Carrie):
+    Three lines of the 2026-12 spec were incomplete. Carrie (2026-12-04):
+    "if it's matching the check file then it's fine", so they stay out:
       - 'Else if the description contains " straight-meets-barrel'  (no result given)
       - '"relaxed fit with a '90s-inspired" or ___'                 (second phrase missing)
       - '"straight" AND ___ -> Straight from Thigh'                  (second condition missing)
       - '"classic straight-leg", "classic straight fit", "straight" AND ___ -> Straight from
          Knee/Thigh': the two complete phrases are used; the "straight AND ___" part is not.
     """
+    # Carrie 2026-12-04: Barrel comes before Taper, so the Leo jean
+    # ("straight-meets-barrel ... tapers to a slim ankle") is Barrel. The
+    # straight-meets-barrel -> Tapered rule is kept in its place after it.
+    if contains_any(desc, BARREL_WORDS): return "Barrel"
     if contains_any(desc, [" straight-meets-barrel "]) and contains_any(desc, ["tapers to a slim ankle"]):
         return "Tapered"
-    if contains_any(desc, BARREL_WORDS): return "Barrel"
     if contains_any(desc, ["skinny"]): return "Skinny"
     if contains_any(desc, ["flare"]): return "Flare"
     if contains_any(desc, ["bootcut"]): return "Bootcut"
@@ -1310,6 +1313,26 @@ def jean_style_from_tags(tags: str) -> str:
     return ""
 
 
+# Leg openings STAUD does not publish (its size charts have no leg opening).
+# Keyed by the first word of the product title. Source noted per entry.
+KNOWN_LEG_OPENINGS: Dict[str, float] = {
+    "TEDDY": 15.75,   # from another retailer's listing, given by Carrie 2026-12-04
+}
+STRAIGHT_STYLES = {"Straight from Knee", "Straight from Thigh", "Straight from Knee/Thigh"}
+
+
+def jean_style_from_leg_opening(title: str, jean_style: str) -> str:
+    """A straight jean with a leg opening from 15.5 to 17 inches (inclusive)
+    is Straight from Knee/Thigh. Only straight styles are changed."""
+    if jean_style not in STRAIGHT_STYLES:
+        return ""
+    words = normalize_text(title).split(" ")
+    opening = KNOWN_LEG_OPENINGS.get(words[0].upper()) if words and words[0] else None
+    if opening is not None and 15.5 <= opening <= 17:
+        return "Straight from Knee/Thigh"
+    return ""
+
+
 def resolve_jean_styles(products: List[Dict[str, Any]]) -> None:
     """The 7-step Jean Style ladder over every product (one entry per
     product/colour page, keys: title, desc, tags, draft_style_name). Sets
@@ -1319,6 +1342,7 @@ def resolve_jean_styles(products: List[Dict[str, Any]]) -> None:
       3  same first title word, all agreeing -> copy
       5  same Style Name (the name before the Jean Style slot is filled),
          all agreeing -> copy
+      then a straight jean whose leg opening is 15.5-17" -> Straight from Knee/Thigh
       7  within one first title word, the minority Jean Style changes to the
          majority one (counted per product page; a tie changes nothing)."""
     def first_word(p: Dict[str, Any]) -> str:
@@ -1350,6 +1374,11 @@ def resolve_jean_styles(products: List[Dict[str, Any]]) -> None:
             if js:
                 p["jean_style"], p["jean_style_step"] = js, "4 tags"
     copy_from_peers(lambda p: p.get("draft_style_name", ""), "5 style name")
+
+    for p in products:   # leg opening, before the step 7 majority vote
+        js = jean_style_from_leg_opening(p["title"], p["jean_style"])
+        if js and js != p["jean_style"]:
+            p["jean_style"], p["jean_style_step"] = js, "leg opening"
 
     by_word: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for p in products:
@@ -2428,7 +2457,8 @@ def main(argv: Optional[List[str]] = None) -> None:
     apply_names(rows, pdp_pages)
     apply_quantity_of_style(rows)
     for r in rows:
-        if not r["Compare at Price"]:
+        # GraphQL sends 0.0 (not null) when there is no compare price; treat it as blank.
+        if not r["Compare at Price"] or r["Compare at Price"] in {"$0", "$0.00"}:
             r["Compare at Price"] = r["Price"]
 
     deduped: List[Dict[str, Any]] = []
