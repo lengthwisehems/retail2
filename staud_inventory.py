@@ -388,6 +388,21 @@ def format_date(value: Optional[str]) -> str:
         return ""
 
 
+def format_datetime_central(value: Optional[str]) -> str:
+    """ISO timestamp -> 'MM/DD/YYYY HH:MM:SS' (24-hour) in US Central time,
+    the database's datetime format (same as Good American's Updated At).
+    Central follows daylight saving (CST in winter, CDT in summer)."""
+    if not value:
+        return ""
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return central_now(dt.timestamp()).strftime("%m/%d/%Y %H:%M:%S")
+
+
 def strip_gid(value: str, prefix: str) -> str:
     if not value:
         return ""
@@ -2309,7 +2324,7 @@ def build_rows(kept: List[Tuple[str, dict]], pdp_pages: Dict[str, str]) -> List[
                 "Handle": handle,
                 "Published At": format_date(product.get("publishedAt")),
                 "Created At": format_date(product.get("createdAt")),
-                "Updated At": format_date(product.get("updatedAt")),
+                "Updated At": format_datetime_central(product.get("updatedAt")),
                 "Product": "", "Product Title Alt": "", "Style Name": style,
                 "Product Type": str(product.get("productType") or "").title(),
                 "Tags": tags,
