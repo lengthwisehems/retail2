@@ -26,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import requests
 from bs4 import BeautifulSoup
@@ -1780,6 +1780,42 @@ def split_title(title: str, color_option: str) -> Tuple[str, str]:
     return head.strip(), colour
 
 
+def _covered_by_keywords(words: Sequence[str], tables: Sequence[Sequence[Tuple[str, str]]]) -> bool:
+    """True when every word is part of a keyword from one of the tables."""
+    text = " ".join(words)
+    covered = set()
+    for table in tables:
+        for kw, _ in table:
+            pat = _KW_CACHE.setdefault(kw, _kw_pattern(kw))
+            for m in pat.finditer(text):
+                covered.update(range(len(text[:m.start()].split()), len(text[:m.end()].split())))
+    return bool(words) and covered >= set(range(len(words)))
+
+
+def split_colour_extras(colour: str, known_colours: Iterable[str]) -> Tuple[str, str]:
+    """(colour, words to move into the name) for one title colour.
+
+    A colour sheds words only when BOTH hold:
+      * the rest of it is another colour seen in this scrape
+        (STONE BLUE STRETCH -> STONE BLUE, STUDDED BLACK -> BLACK), and
+      * every word it sheds is a Styling or Fabric naming keyword
+        (STRETCH, STUDDED; not JET, so JET BLACK stays; not CREASE, so
+        ARCHIVE CREASE stays).
+    The longest matching colour wins."""
+    words = clean_title_text(colour).upper().split()
+    known = {clean_title_text(c).upper() for c in known_colours if c} - {" ".join(words)}
+    best: Optional[Tuple[int, int]] = None
+    for i in range(len(words)):
+        for j in range(i + 1, len(words) + 1):
+            if " ".join(words[i:j]) in known and (best is None or j - i > best[1] - best[0]):
+                if _covered_by_keywords(words[:i] + words[j:], (KW_STYLING, KW_FABRIC)):
+                    best = (i, j)
+    if best is None:
+        return " ".join(words), ""
+    i, j = best
+    return " ".join(words[i:j]), " ".join(words[:i] + words[j:])
+
+
 def name_parts(title: str, color_option: str = "") -> Dict[str, Any]:
     """Every keyword slot of one product title (before Jean Style is known)."""
     raw_name, colour = split_title(title, color_option)
@@ -2272,13 +2308,31 @@ def build_rows(kept: List[Tuple[str, dict]], pdp_pages: Dict[str, str]) -> List[
         values = [[next((str(o.get("value") or "") for o in v.get("selectedOptions") or [] if o.get("name") == nm), "")
                    for nm in option_names] for v in variants]
         color_idx, size_idx, inseam_idx = classify_options(option_names, values, label=handle)
-        parts = name_parts(title)
         infos.append({
             "handle": handle, "product": product, "title": title, "desc": description,
             "tags": ", ".join(product.get("tags") or []), "pdp": pdp, "variants": variants, "values": values,
-            "color_idx": color_idx, "size_idx": size_idx, "inseam_idx": inseam_idx, "parts": parts,
-            "draft_style_name": build_style_name(parts, "", title),
+            "color_idx": color_idx, "size_idx": size_idx, "inseam_idx": inseam_idx,
         })
+
+    # ---- colour: the title's colour; keyword words it shares with another
+    # colour move into the name (STONE BLUE STRETCH -> STONE BLUE + STRETCH)
+    known_colours = set()
+    for info in infos:
+        known_colours.add(split_title(info["title"], "")[1].upper())
+        if info["color_idx"] is not None:
+            known_colours.update(v[info["color_idx"]].upper() for v in info["values"] if info["color_idx"] < len(v))
+    for info in infos:
+        head, title_colour = split_title(info["title"], "")
+        name_text = head
+        if title_colour:
+            title_colour, extras = split_colour_extras(title_colour, known_colours)
+            if extras:
+                name_text = f"{head} {extras.title()}"
+                logging.info("%s: colour %r -> %r, %r moved into the name", info["handle"],
+                             split_title(info["title"], "")[1], title_colour, extras)
+        info["title_colour"] = title_colour
+        info["parts"] = name_parts(f"{name_text} {TITLE_COLOR_SEP} {title_colour}" if title_colour else name_text)
+        info["draft_style_name"] = build_style_name(info["parts"], "", info["title"])
 
     resolve_jean_styles(infos)
 
@@ -2300,6 +2354,7 @@ def build_rows(kept: List[Tuple[str, dict]], pdp_pages: Dict[str, str]) -> List[
         for variant, vals in zip(info["variants"], info["values"]):
             pick = lambda idx: vals[idx] if idx is not None and idx < len(vals) else ""  # noqa: E731
             color, size, inseam_option = pick(info["color_idx"]), pick(info["size_idx"]), pick(info["inseam_idx"])
+            color = info["title_colour"] or color  # Color = the title's colour when the title has one
             size_key = normalize_size_token(size)
             # Inseam: the variant's own option -> size chart -> description (METHOD 3) -> handle
             if inseam_option:
