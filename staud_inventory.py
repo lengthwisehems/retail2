@@ -201,6 +201,7 @@ query CollectionProducts($handle: String!, $cursor: String) {
         options { name values }
         onlineStoreUrl
         featuredImage { url }
+        colorGroups: metafield(namespace: "filter", key: "color_groups") { value }
         variants(first: 100) {
           nodes {
             id
@@ -238,6 +239,7 @@ query ProductByHandle($handle: String!) {
     options { name values }
     onlineStoreUrl
     featuredImage { url }
+    colorGroups: metafield(namespace: "filter", key: "color_groups") { value }
     variants(first: 100) {
       nodes {
         id
@@ -2269,6 +2271,22 @@ def determine_color_standardized(tags: str, color: str) -> str:
     return ""
 
 
+def color_groups_value(product: dict) -> str:
+    """The site's Color filter (product metafield filter.color_groups, a list
+    such as ["Blue"]) as text; several values are joined with ", ". Blank when
+    the product has none or came from the .json fallback (no metafields there)."""
+    raw = ((product.get("colorGroups") or {}).get("value") or "").strip()
+    if not raw:
+        return ""
+    try:
+        values = json.loads(raw)
+    except ValueError:
+        values = [raw]
+    if isinstance(values, str):
+        values = [values]
+    return ", ".join(str(v).strip() for v in values if str(v).strip())
+
+
 def determine_stretch(desc: str) -> str:
     if contains_any(desc, ["rigid"]): return "Rigid"
     if contains_any(desc, ["super stretch"]): return "High Stretch"
@@ -2431,7 +2449,8 @@ def build_rows(kept: List[Tuple[str, dict]], pdp_pages: Dict[str, str]) -> List[
                 "Inseam Label": "",
                 "Inseam Label Multi": "",
                 "Rise Label": rise_label,
-                "Color - Standardized": determine_color_standardized(tags, color),
+                # Fallback: the site's Color filter, only when the rules above find nothing.
+                "Color - Standardized": determine_color_standardized(tags, color) or color_groups_value(product),
                 "Stretch": determine_stretch(description),
                 # internal (not written)
                 "_title": title, "_parts": info["parts"], "_has_inseam_option": bool(inseam_option),
