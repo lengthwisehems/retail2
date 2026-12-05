@@ -301,6 +301,12 @@ def configure_logging() -> None:
         root.addHandler(handler)
 
 
+def log_alert(message: str) -> None:
+    """A problem the run worked around, so the CSV still looks normal.
+    scrape_alert.py (fallbacks) emails every "[ALERT]" line of this run."""
+    logging.warning("[ALERT] %s", message)
+
+
 _WORKING_TOKEN: Optional[str] = None
 
 
@@ -2149,6 +2155,7 @@ def product_from_json(handle: str) -> Optional[dict]:
         })
     tags = p.get("tags") or ""
     return {
+        "_source": "json",  # read from the site's .json (GraphQL was not used)
         "id": f"gid://shopify/Product/{p.get('id')}",
         "handle": p.get("handle") or handle,
         "title": p.get("title") or "",
@@ -2271,6 +2278,10 @@ def determine_color_standardized(tags: str, color: str) -> str:
     return ""
 
 
+# The site's colour groups that we name differently (Carrie, 2026-12-05).
+COLOR_GROUP_RENAME = {"cream": "White"}
+
+
 def color_groups_value(product: dict) -> str:
     """The site's Color filter (product metafield filter.color_groups, a list
     such as ["Blue"]) as text; several values are joined with ", ". Blank when
@@ -2284,7 +2295,8 @@ def color_groups_value(product: dict) -> str:
         values = [raw]
     if isinstance(values, str):
         values = [values]
-    return ", ".join(str(v).strip() for v in values if str(v).strip())
+    names = [COLOR_GROUP_RENAME.get(str(v).strip().lower(), str(v).strip()) for v in values if str(v).strip()]
+    return ", ".join(dict.fromkeys(names))
 
 
 def determine_stretch(desc: str) -> str:
@@ -2309,7 +2321,8 @@ def fetch_products(no_graphql: bool) -> Tuple[Dict[str, dict], bool]:
                     if prod.get("handle"):
                         products_by_handle[str(prod["handle"])] = prod
         except Exception as exc:  # noqa: BLE001
-            logging.warning("GraphQL is not answering (%s). Reading products from the site's .json instead.", exc)
+            log_alert(f"GraphQL failed ({exc}). Products and Quantity Available were read from the site's "
+                      ".json instead; Quantity Available (Instore/Online Inventory) and Daily Purchase may be blank.")
             graphql_ok = False
             products_by_handle.clear()
     for c in COLLECTION_HANDLES:
@@ -2382,6 +2395,7 @@ def build_rows(kept: List[Tuple[str, dict]], pdp_pages: Dict[str, str]) -> List[
 
     # ---- per variant ----------------------------------------------------------
     rows: List[Dict[str, Any]] = []
+    qty_from_backup: Set[str] = set()
     for info in infos:
         handle, product, title, description = info["handle"], info["product"], info["title"], info["desc"]
         tags, jean_style = info["tags"], info["jean_style"]
@@ -2415,6 +2429,8 @@ def build_rows(kept: List[Tuple[str, dict]], pdp_pages: Dict[str, str]) -> List[
             if qty is None:
                 if qty_fallback is None:
                     qty_fallback = fallback_quantities(handle, pdp_pages.get(handle, ""))
+                    if product.get("_source") != "json":
+                        qty_from_backup.add(handle)
                 vid = strip_gid(str(variant.get("id") or ""), "gid://shopify/ProductVariant/")
                 qty = qty_fallback.get(f"id:{vid}", qty_fallback.get(_qty_key(vals)))
             sku_brand = str(variant.get("sku") or "")
@@ -2457,6 +2473,9 @@ def build_rows(kept: List[Tuple[str, dict]], pdp_pages: Dict[str, str]) -> List[
                 "_inseam_source": inseam_source, "_title_key": info["parts"]["name"].upper(),
                 "_color_key": info["parts"]["colour"].upper(),
             })
+    if qty_from_backup:
+        log_alert(f"GraphQL gave no Quantity Available for {len(qty_from_backup)} product(s); read from the site's "
+                  f"backup sources instead: {', '.join(sorted(qty_from_backup))}")
     return rows
 
 
@@ -2527,11 +2546,11 @@ def apply_names(rows: List[Dict[str, Any]], pdp_pages: Optional[Dict[str, str]])
         r["Variant Title"] = NAME_SEP.join(x for x in (r["Product Title Alt"], (r["Size"] or "").upper()) if x)
 
 
-def fetch_store_inventory(variant_ids: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+def fetch_store_inventory(variant_ids: Sequence[str]) -> Optional[Dict[str, Dict[str, Any]]]:
     """Stock by location for each variant id (numbers, no gid prefix):
     {"online": warehouse units, "instore": all other locations, "total": the
     store token's own quantityAvailable}. A variant the store token cannot
-    see is left out. Returns {} if the store query fails."""
+    see is left out. Returns None if the store query fails."""
     token = (os.getenv(STORE_TOKEN_ENV_VAR) or "").strip() or STORE_TOKEN
     headers = {"X-Shopify-Storefront-Access-Token": token, "Content-Type": "application/json"}
     ids = list(dict.fromkeys(v for v in variant_ids if v))
@@ -2546,13 +2565,15 @@ def fetch_store_inventory(variant_ids: Sequence[str]) -> Dict[str, Dict[str, Any
                                    payload={"query": GRAPHQL_STORE_QUERY, "variables": {"ids": gids}})
             data = resp.json() if resp.status_code == 200 else {}
         except Exception as exc:  # noqa: BLE001
-            logging.warning("Store inventory query failed (%s); store columns will be blank", exc)
-            return {}
+            log_alert(f"Store inventory GraphQL failed ({exc}); Quantity Available (Instore/Online Inventory) "
+                      "and Daily Purchase are blank")
+            return None
         errors = data.get("errors") or []
         if errors or not data.get("data"):
             msg = errors[0].get("message") if errors else f"HTTP {resp.status_code}"
-            logging.warning("Store inventory query refused (%s); store columns will be blank", msg)
-            return {}
+            log_alert(f"Store inventory GraphQL refused ({msg}); Quantity Available (Instore/Online Inventory) "
+                      "and Daily Purchase are blank")
+            return None
         for node in data["data"].get("nodes") or []:
             if not node:
                 continue
@@ -2576,7 +2597,8 @@ def fetch_store_inventory(variant_ids: Sequence[str]) -> Dict[str, Dict[str, Any
                  "; ".join(f"{n} ({i}){' = online' if i == ONLINE_LOCATION_ID else ''}"
                            for i, n in sorted(locations.items(), key=lambda x: x[1])) or "none")
     if locations and ONLINE_LOCATION_ID not in locations:
-        logging.warning("The online warehouse location %s was not seen; check ONLINE_LOCATION_ID", ONLINE_LOCATION_ID)
+        log_alert(f"The online warehouse location {ONLINE_LOCATION_ID} was not in the store inventory; every unit "
+                  "counted as Instore. Check ONLINE_LOCATION_ID")
     return out
 
 
@@ -2584,7 +2606,11 @@ def apply_store_inventory(rows: List[Dict[str, Any]], skip: bool) -> None:
     """Quantity Available (Instore Inventory) = every location except the warehouse;
     Quantity Available (Online Inventory) = the warehouse;
     Daily Purchase = all locations - Quantity Available.
-    So Instore + Online - Daily Purchase = Quantity Available on every row."""
+    So Instore + Online - Daily Purchase = Quantity Available on every row.
+    Sizes the store token cannot see (15 jeans on 2026-12-05, selling online
+    only as far as we can tell): Online = Quantity Available, Instore = 0,
+    Daily Purchase = 0. If the store token starts seeing them, the normal
+    split above takes over by itself."""
     for r in rows:
         r["Quantity Available (Instore Inventory)"] = ""
         r["Quantity Available (Online Inventory)"] = ""
@@ -2593,7 +2619,11 @@ def apply_store_inventory(rows: List[Dict[str, Any]], skip: bool) -> None:
         logging.info("Store inventory skipped (--no-graphql); store columns are blank")
         return
     stock = fetch_store_inventory([r["SKU - Shopify"] for r in rows])
+    if stock is None:
+        return
     if not stock:
+        log_alert("The store inventory token could not see any of the jeans (its access may have changed); "
+                  "Quantity Available (Instore/Online Inventory) and Daily Purchase are blank")
         return
     unseen: Set[str] = set()
     total_differs = 0
@@ -2601,6 +2631,10 @@ def apply_store_inventory(rows: List[Dict[str, Any]], skip: bool) -> None:
         s = stock.get(r["SKU - Shopify"])
         if s is None:
             unseen.add(r["Handle"])
+            if r["Quantity Available"] != "":
+                r["Quantity Available (Instore Inventory)"] = 0
+                r["Quantity Available (Online Inventory)"] = int(r["Quantity Available"])
+                r["Daily Purchase"] = 0
             continue
         r["Quantity Available (Instore Inventory)"] = s["instore"]
         r["Quantity Available (Online Inventory)"] = s["online"]
@@ -2609,13 +2643,13 @@ def apply_store_inventory(rows: List[Dict[str, Any]], skip: bool) -> None:
             if s["total"] is not None and int(s["total"]) != int(r["Quantity Available"]):
                 total_differs += 1
     if unseen:
-        logging.warning("No store inventory for %s handle(s) (the store token cannot see them); "
-                        "their store columns are blank: %s", len(unseen), ", ".join(sorted(unseen)))
+        logging.info("No store inventory for %s handle(s) (the store token cannot see them); "
+                     "Online = Quantity Available for them: %s", len(unseen), ", ".join(sorted(unseen)))
     if total_differs:
         logging.warning("%s size(s) changed Quantity Available between the two GraphQL reads "
                         "(stock moved during the run); Daily Purchase uses the main read", total_differs)
-    filled = sum(1 for r in rows if r["Daily Purchase"] != "")
-    logging.info("Store inventory filled for %s of %s rows", filled, len(rows))
+    filled = sum(1 for r in rows if r["SKU - Shopify"] in stock)
+    logging.info("Store inventory split for %s of %s rows (the rest: Online = Quantity Available)", filled, len(rows))
 
 
 def apply_quantity_of_style(rows: List[Dict[str, Any]]) -> None:
