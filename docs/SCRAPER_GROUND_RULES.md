@@ -39,6 +39,34 @@ an error message, not into a committed file.
 * long steps show **progress and an ETA**
 * **dry run first**: the real run only happens on a second, explicit command
 
+**Inventory: always have a fallback, and alert when it is used.**
+
+1. **Always add a fallback source for inventory (if available).** `Quantity Available` must
+   not depend on a single source. If the site exposes inventory anywhere else - the
+   product's `.json` / `.js`, an app's config on the product page (e.g. `_BISConfig.product`,
+   `Subify-config`), Algolia, Searchspring - read it when the primary source (usually GraphQL)
+   fails or returns no quantity. On a normal run, check the fallback's numbers match the
+   primary's before relying on it. If the brand has no second source, say so in a comment.
+2. **If the primary source fails, log an `[ALERT]` line so the notifications pick it up.**
+   A fallback keeps the CSV looking normal, so the "Failed" email and the 8:00 blob check
+   never notice. Log a line containing `[ALERT]` and say what happened and which columns
+   are affected; `scrape_alert.py fallbacks` emails every `[ALERT]` line from that run as
+   `[Brand] Used a Fallback` (see `Scrape Alerts/README.md`).
+
+   ```python
+   def log_alert(message):
+       """A problem the run worked around, so the CSV still looks normal."""
+       logging.warning("[ALERT] %s", message)
+
+   log_alert(f"GraphQL failed ({exc}). Quantity Available was read from the site's .json "
+             "instead; Quantity Available (Instore/Online Inventory) may be blank.")
+   ```
+
+   Alert when the primary source fails outright, when it returns no quantity for some
+   products, and when a column goes blank because of it. Do not alert when a test flag
+   deliberately skips the primary source (e.g. `--no-graphql`). The credentials rule above
+   applies to alert text too.
+
 ---
 
 # 1. The output contract
@@ -590,6 +618,8 @@ size '00' still '00', not '0'                                every row
 dates MM/DD/YYYY, datetimes MM/DD/YYYY HH:MM:SS              every row
 prices formatted $###.##                                     every row
 rows where a page could not be read                          reported, not blank
+primary inventory source forced to fail                      Quantity Available still
+                                                             filled; [ALERT] in the log
 the run's final pace is back near the floor                  (a stuck pace means 5.3)
 product pages fetched vs products in the run                 far fewer (see 5.2)
 credentials anywhere in the log or output                    none
