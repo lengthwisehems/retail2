@@ -176,8 +176,8 @@ FILTER_PRODUCT_TYPE_WORDS = {
 CSV_HEADERS = [
     "Style Id", "Handle", "Published At", "Created At", "Updated At", "Product", "Product Title Alt", "Style Name",
     "Product Type", "Tags", "Vendor", "Description", "Variant Title", "Color", "Size", "Rise", "Inseam", "Price",
-    "Compare at Price", "Available for Sale", "Quantity Available (Instore Inventory)",
-    "Quantity Available (Online Inventory)", "Quantity Available", "Quantity of style", "Daily Purchase", "SKU - Shopify",
+    "Compare at Price", "Available for Sale", "Quantity Available", "Quantity Available (Instore Inventory)",
+    "Quantity Available (Online Inventory)", "Quantity of style", "Daily Purchase", "SKU - Shopify",
     "SKU - Brand", "Barcode", "Image URL", "SKU URL", "Jean Style", "Inseam Style", "Inseam Label",
     "Inseam Label Multi", "Rise Label", "Color - Standardized", "Stretch",
 ]
