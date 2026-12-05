@@ -29,6 +29,12 @@ set "SCRAPER_TIMEOUT_SEC=1500"
 
 set "FAILED_LIST=%LOGS%\failed_brands_this_run.txt"
 if exist "%FAILED_LIST%" del /f /q "%FAILED_LIST%"
+REM Every brand that ran, one line each: the brand, a bar, then its log path, so
+REM scrape_alert.py can email any "[ALERT]" lines (problems a scraper worked
+REM around). The bar is kept in RAN_SEP so cmd never reads it as a pipe.
+set "RAN_LIST=%LOGS%\ran_brands_this_run.txt"
+set "RAN_SEP=|"
+if exist "%RAN_LIST%" del /f /q "%RAN_LIST%"
 
 echo Ensuring required Python packages...
 "%PY%" -m pip install --disable-pip-version-check -q --upgrade pip
@@ -215,6 +221,7 @@ if "%FINAL_EXIT%"=="0" (
 
 if exist "%ROOT%scrape_alert.py" (
     "%PY%" "%ROOT%scrape_alert.py" failures --list "%FAILED_LIST%"
+    "%PY%" "%ROOT%scrape_alert.py" fallbacks --ran "%RAN_LIST%"
 ) else (
     echo([WARN] scrape_alert.py not found next to run.cmd; failure email skipped.
 )
@@ -269,6 +276,7 @@ powershell -NoProfile -NonInteractive -Command "& { $q=[char]34; $p=Start-Proces
 set "PYTHON_EXIT=!ERRORLEVEL!"
 if exist "!LOGFILE!.out" (type "!LOGFILE!.out" >> "!LOGFILE!" 2>nul & del /f /q "!LOGFILE!.out" 2>nul)
 if exist "!LOGFILE!.err" (type "!LOGFILE!.err" >> "!LOGFILE!" 2>nul & del /f /q "!LOGFILE!.err" 2>nul)
+>>"!RAN_LIST!" echo(!SCRAPER_NAME!!RAN_SEP!!LOGFILE!
 set "SCRAPER_EXIT=!PYTHON_EXIT!"
 if not "!PYTHON_EXIT!"=="0" (
     if "!PYTHON_EXIT!"=="124" (

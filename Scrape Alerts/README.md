@@ -1,10 +1,11 @@
 # Scrape Alerts — setup
 
-Two emails:
+Three emails:
 
 | Email subject | When | Sent by |
 |---|---|---|
 | `[Staud] [Edyson] Failed` | At the end of a scrape run, for any brand whose scraper failed | the scraper WebJob's `run.cmd` |
+| `[Staud] Used a Fallback` | At the end of a scrape run, for any brand that finished but printed an `[ALERT]` line (it worked around a problem, e.g. Staud's GraphQL was blocked, so its file still looks normal) | the scraper WebJob's `run.cmd` |
 | `[Edyson] [RamyBrook] Need to Be Reviewed` | Every morning at 8:00 for any brand that missed a run, sent a near-empty file (< 25 KB), or shrank 40%+ vs. the same run the day before | the new `BlobHealthCheck` WebJob |
 
 Each email body lists the reason for each brand. Set `ALERT_INCLUDE_DETAILS` to `0` if you want subject-only emails.
@@ -70,6 +71,23 @@ If you have separate noon and midnight jobs, make the same 4 edits in each job's
    endlocal & exit /b %FINAL_EXIT%
    ```
 
+Then 3 more lines for the **Used a Fallback** email (already in `DailyScrape (fixed 11-23)\run.cmd`):
+
+5. Right under the two `FAILED_LIST` lines from edit 1:
+   ```bat
+   set "RAN_LIST=%LOGS%\ran_brands_this_run.txt"
+   set "RAN_SEP=|"
+   if exist "%RAN_LIST%" del /f /q "%RAN_LIST%"
+   ```
+6. In `:RunScraper`, right under the line that starts `if exist "!LOGFILE!.err"`:
+   ```bat
+   >>"!RAN_LIST!" echo(!SCRAPER_NAME!!RAN_SEP!!LOGFILE!
+   ```
+7. Under the `failures` line from edit 3:
+   ```bat
+       "%PY%" "%ROOT%scrape_alert.py" fallbacks --ran "%RAN_LIST%"
+   ```
+
 Edits 3 and 4 also fix why the job always said **Success**. `call :ReturnFinalExit` returned and then
 ran into `:RunScraper` with no arguments (the `[WARN] RunScraper called with no arguments` line at the
 end of your log), which exited with 0. Runs with a failed brand will now show **Failed** in Azure.
@@ -107,6 +125,21 @@ REM actually send a test email through the Logic App
 set ALERT_WEBHOOK_URL=<paste the Logic App URL>
 python scrape_alert.py blobcheck --sas-file "..\..\2. Database Build\claude_blob_sas.txt"
 ```
+
+## How "Used a Fallback" decides
+
+- A scraper prints a line containing `[ALERT] <what happened>` when it hits a problem it can work
+  around. The run still succeeds and the CSV is uploaded, so neither "Failed" nor the 8:00 blob
+  check would notice.
+- `run.cmd` writes one `Brand|log path` line per scraper it ran. The script reads each brand log only
+  from that brand's last `===== ... START - <Brand> =====` line (written by `run.cmd` before each run), so
+  an old run's alerts are never sent again.
+- The email lists each brand with its `[ALERT]` messages (up to 10 per brand).
+- Staud prints `[ALERT]` when: GraphQL fails and products/Quantity Available come from the site's `.json`;
+  the store inventory query fails or is refused (Instore/Online Inventory and Daily Purchase blank);
+  the store token sees none of the jeans; the online warehouse location is missing; or GraphQL returns
+  no Quantity Available, so it is read from the site's backup sources. A run with `--no-graphql` (testing) does not alert.
+- Any other scraper can use it the same way: print a line containing `[ALERT]`.
 
 ## How "Need to Be Reviewed" decides
 

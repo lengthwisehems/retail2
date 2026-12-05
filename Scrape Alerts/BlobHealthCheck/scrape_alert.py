@@ -10,6 +10,17 @@ Two checks, two separate emails:
          python scrape_alert.py failures --list  "D:\\home\\data\\logs\\failed_brands_this_run.txt"
          python scrape_alert.py failures --log   "path\\to\\webjob_output_log.txt"   (scans for "[ERROR] <Brand> failed")
 
+  1b. FALLBACKS  (run at the end of the scraper WebJob's run.cmd, after FAILURES)
+     A scraper that hits a problem it can work around (e.g. Staud: GraphQL blocked, so
+     Quantity Available comes from the site's .json and the store inventory columns are
+     blank) still writes a normal-looking CSV, so FAILURES and BLOB CHECK never see it.
+     Such scrapers print a line containing "[ALERT] <what happened>". run.cmd writes one
+     "<Brand>|<log path>" line per scraper it ran; this reads each brand log from that
+     brand's last "START - <Brand>" marker (= this run only) and sends
+         Subject: [Staud] Used a Fallback
+
+         python scrape_alert.py fallbacks --ran "D:\\home\\data\\logs\\ran_brands_this_run.txt"
+
   2. BLOB CHECK  (run once a day as its own WebJob)
      Lists every CSV in the scraperoutput container and flags a brand when
        - no new file has arrived for longer than its normal gap + grace hours
@@ -68,6 +79,8 @@ BLOB_BASE_PATH = "outputs/"
 
 FILENAME_RE = re.compile(r"_(\d{4}-\d{2}-\d{2})_(\d{2}-\d{2}-\d{2})\.csv$", re.IGNORECASE)
 LOG_FAILED_RE = re.compile(r"\[ERROR\]\s+(\S+)\s+failed", re.IGNORECASE)
+ALERT_LINE_RE = re.compile(r"\[ALERT\]\s*(.*\S)")
+MAX_ALERTS_PER_BRAND = 10    # keep the email short if a scraper repeats itself
 
 LOOKBACK_HOURS = 24          # size checks look at files that arrived in this window
 SAME_RUN_TOLERANCE_H = 4     # "same run yesterday" = filename time 24 h earlier, +/- this
@@ -189,6 +202,58 @@ def cmd_failures(args):
     if args.list:
         body += "\n\nSee each brand's log under D:\\home\\data\\logs\\<Brand>\\."
     ok = send_alert(make_subject(brands, "Failed"), body, args.dry_run)
+    return 0 if ok else 1
+
+
+# --------------------------------------------------------------------------- check 1b: fallbacks
+
+def read_ran_list(path):
+    """One '<Brand>|<log path>' per line (written by run.cmd). Missing file = nothing ran."""
+    if not path or not os.path.exists(path):
+        return []
+    out = []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for ln in fh:
+            brand, sep, log = ln.strip().partition("|")
+            if sep and brand.strip() and log.strip():
+                out.append((brand.strip(), log.strip().strip('"')))
+    return list(dict.fromkeys(out))
+
+
+def read_run_alerts(log_path, brand):
+    """The '[ALERT] ...' messages from this run only: the part of the brand log after its
+    last '===== ... START - <Brand> =====' marker (run.cmd writes one before each run)."""
+    if not os.path.exists(log_path):
+        return []
+    with open(log_path, encoding="utf-8", errors="replace") as fh:
+        lines = fh.read().splitlines()
+    start_re = re.compile(r"=+\s.*\bSTART - " + re.escape(brand) + r"\s*=+", re.IGNORECASE)
+    starts = [i for i, ln in enumerate(lines) if start_re.search(ln)]
+    run_lines = lines[starts[-1] + 1:] if starts else lines
+    alerts = [m.group(1) for m in (ALERT_LINE_RE.search(ln) for ln in run_lines) if m]
+    return list(dict.fromkeys(alerts))
+
+
+def cmd_fallbacks(args):
+    problems = {}
+    for brand, log in read_ran_list(args.ran):
+        alerts = read_run_alerts(log, brand)
+        for a in alerts:
+            if a not in problems.setdefault(brand, []):
+                problems[brand].append(a)
+    if not problems:
+        print("[INFO] No scraper used a fallback this run; no alert sent.")
+        return 0
+    body_lines = ["These scrapers finished, but had to work around a problem.",
+                  "Their files were uploaded; the columns named below may be blank or less accurate.", ""]
+    for brand, alerts in problems.items():
+        body_lines.append(brand)
+        body_lines.extend(f"  - {a}" for a in alerts[:MAX_ALERTS_PER_BRAND])
+        if len(alerts) > MAX_ALERTS_PER_BRAND:
+            body_lines.append(f"  - ... and {len(alerts) - MAX_ALERTS_PER_BRAND} more; see the brand log")
+    body = "\n".join(body_lines)
+    print(body)
+    ok = send_alert(make_subject(list(problems), "Used a Fallback"), body, args.dry_run)
     return 0 if ok else 1
 
 
@@ -391,6 +456,10 @@ def main(argv=None):
     src.add_argument("--log", help="log file to scan for '[ERROR] <Brand> failed'")
     f.add_argument("--dry-run", action="store_true", help="print the email instead of sending")
 
+    fb = sub.add_parser("fallbacks", help="email the brands that printed [ALERT] lines in this run")
+    fb.add_argument("--ran", required=True, help="file with one '<Brand>|<log path>' per line (written by run.cmd)")
+    fb.add_argument("--dry-run", action="store_true", help="print the email instead of sending")
+
     b = sub.add_parser("blobcheck", help="check blob storage for missed or shrunken files")
     b.add_argument("--sas-file", help="text file holding a container SAS URL (for local runs)")
     b.add_argument("--from-csv", help=argparse.SUPPRESS)   # testing: saved listing
@@ -398,7 +467,8 @@ def main(argv=None):
     b.add_argument("--dry-run", action="store_true", help="print the email instead of sending")
 
     args = p.parse_args(argv)
-    return cmd_failures(args) if args.command == "failures" else cmd_blobcheck(args)
+    commands = {"failures": cmd_failures, "fallbacks": cmd_fallbacks, "blobcheck": cmd_blobcheck}
+    return commands[args.command](args)
 
 
 if __name__ == "__main__":

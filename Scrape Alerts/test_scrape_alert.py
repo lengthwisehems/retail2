@@ -196,6 +196,101 @@ class FailuresTests(unittest.TestCase):
             os.unlink(fh.name)
 
 
+class FallbacksTests(unittest.TestCase):
+    """scrape_alert.py fallbacks: [ALERT] lines from this run of each brand log."""
+
+    # Two real Staud runs as run.cmd writes them to staud_run.log: an older run that hit
+    # the GraphQL fallback (lines from the 12/04/2026 test with GraphQL blocked), then a
+    # clean run. Only the newest run counts.
+    OLD_RUN = (
+        "===== Fri 12/04/2026 19:48:00.10 START - Staud =====\n"
+        "2026-12-04 19:48:08 CST [WARNING] [ALERT] GraphQL failed (No working Shopify storefront token. "
+        "All of these were rejected: 1fd95522..., 17902caa.... Find a new one in the staud.clothing page "
+        "source and add it to HARDCODED_TOKENS.). Products and Quantity Available were read from the site's "
+        ".json instead; Quantity Available (Instore/Online Inventory) and Daily Purchase may be blank.\n"
+        "2026-12-04 19:50:54 CST [WARNING] [ALERT] Store inventory GraphQL refused (HTTP 415); Quantity "
+        "Available (Instore/Online Inventory) and Daily Purchase are blank\n"
+        "2026-12-04 19:50:54 CST [INFO] CSV written: C:\\home\\site\\wwwroot\\Staud\\Output\\STAUD_2026-12-04_19-50-54.csv\n"
+        "===== Fri 12/04/2026 19:51:00.00 DONE - Staud =====\n"
+        "End: Fri 12/04/2026 19:51:00.00 exit 0\n\n"
+    )
+    CLEAN_RUN = (
+        "===== Sat 12/05/2026  0:15:00.10 START - Staud =====\n"
+        "2026-12-05 00:15:59 CST [INFO] Store inventory split for 714 of 1002 rows\n"
+        "2026-12-05 00:16:00 CST [INFO] CSV written: C:\\home\\site\\wwwroot\\Staud\\Output\\STAUD_2026-12-05_00-16-00.csv\n"
+        "===== Sat 12/05/2026  0:16:01.00 DONE - Staud =====\n"
+        "End: Sat 12/05/2026  0:16:01.00 exit 0\n\n"
+    )
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.dir, ignore_errors=True))
+
+    def write(self, name, text):
+        path = os.path.join(self.dir, name)
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        return path
+
+    def run_cmd(self, ran_path):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = sa.main(["fallbacks", "--ran", ran_path, "--dry-run"])
+        return rc, out.getvalue()
+
+    def test_alerts_from_newest_run_only(self):
+        log = self.write("staud_run.log", self.OLD_RUN + self.CLEAN_RUN)
+        self.assertEqual(sa.read_run_alerts(log, "Staud"), [])
+        log = self.write("staud_run.log", self.CLEAN_RUN + self.OLD_RUN)
+        alerts = sa.read_run_alerts(log, "Staud")
+        self.assertEqual(len(alerts), 2)
+        self.assertTrue(alerts[0].startswith("GraphQL failed (No working Shopify storefront token."))
+        self.assertTrue(alerts[1].startswith("Store inventory GraphQL refused (HTTP 415)"))
+
+    def test_email_lists_each_brand_and_reason(self):
+        staud = self.write("staud_run.log", self.CLEAN_RUN + self.OLD_RUN)
+        rudes = self.write("rudes_run.log", "===== x START - Rudes =====\n[INFO] fine\n")
+        ran = self.write("ran.txt", f"Rudes|{rudes}\r\nStaud|\"{staud}\"\r\n\r\nbad line\r\n")
+        rc, out = self.run_cmd(ran)
+        self.assertEqual(rc, 0)
+        self.assertIn("Subject: [Staud] Used a Fallback", out)
+        self.assertNotIn("[Rudes]", out)
+        self.assertIn("  - GraphQL failed (No working Shopify storefront token.", out)
+        self.assertIn("  - Store inventory GraphQL refused (HTTP 415)", out)
+
+    def test_clean_run_sends_nothing(self):
+        staud = self.write("staud_run.log", self.OLD_RUN + self.CLEAN_RUN)
+        rc, out = self.run_cmd(self.write("ran.txt", f"Staud|{staud}\n"))
+        self.assertEqual(rc, 0)
+        self.assertIn("No scraper used a fallback", out)
+        self.assertNotIn("Subject:", out)
+
+    def test_missing_files_mean_nothing_to_report(self):
+        rc, out = self.run_cmd(os.path.join(self.dir, "nope.txt"))
+        self.assertEqual((rc, "No scraper used a fallback" in out), (0, True))
+        ran = self.write("ran.txt", f"Staud|{os.path.join(self.dir, 'missing.log')}\n")
+        self.assertEqual(self.run_cmd(ran)[0], 0)
+
+    def test_marker_for_another_brand_is_not_this_brands_run(self):
+        # AYR logs into the AMO folder; a 'START - AMO' marker must not start Staud's run
+        log = self.write("shared.log", "===== x START - Staud =====\n[ALERT] staud problem\n"
+                                       "===== y START - AMO =====\n[INFO] amo ok\n")
+        self.assertEqual(sa.read_run_alerts(log, "Staud"), ["staud problem"])
+        self.assertEqual(sa.read_run_alerts(log, "AMO"), [])
+
+    def test_alert_lines_do_not_count_as_failures(self):
+        log = self.write("webjob.log", self.OLD_RUN)
+        self.assertEqual(sa.read_failed_from_log(log), [])
+
+    def test_long_list_is_capped(self):
+        many = "".join(f"[ALERT] problem {i}\n" for i in range(15))
+        log = self.write("staud_run.log", "===== x START - Staud =====\n" + many)
+        rc, out = self.run_cmd(self.write("ran.txt", f"Staud|{log}\n"))
+        self.assertIn("  - problem 9", out)
+        self.assertNotIn("  - problem 10", out)
+        self.assertIn("... and 5 more", out)
+
+
 # ----------------------------------------------------------------- sending, against local fakes
 
 def free_port():
